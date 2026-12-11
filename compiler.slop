@@ -8142,6 +8142,14 @@ fn gen_for() {
     let n_hoist = len(g_hoisted)
     if mode == 0 {
         hoist_from_body(var)
+        if alias and pair_for(var, idx, lim, l_end) {
+            place(l_end)
+            while len(g_hoisted) > n_hoist {
+                pop(g_hoisted)
+            }
+            g_lc_n = saved_n
+            return
+        }
         # test once here, then at the bottom of each pass
         loc_load(0, idx)
         e_alu_mem(2, 5, lim)
@@ -8184,6 +8192,259 @@ fn gen_for() {
         pop(g_hoisted)
     }
     g_lc_n = saved_n
+}
+
+# ============================================================================
+# paired loops: `for v in a..b { <sums on new names> while c { <sums> }
+# <updates of outside names> }`. Each pass only depends on v, so two passes
+# run side by side: their math chains overlap and the CPU stays busy. The
+# results are exactly the same as one pass at a time.
+# ============================================================================
+let g_pair_new: array[string] = []
+let g_pair_at: array[int] = []
+let g_pair_txt: array[string] = []
+
+fn pair_sym_ok(t: string) -> bool {
+    return t == "=" or t == "+=" or t == "-=" or t == "*=" or t == "(" or t == ")" or t == "+" or t == "-" or t == "*" or t == "/" or t == "<" or t == "<=" or t == ">" or t == ">=" or t == "==" or t == "!=" or t == ","
+}
+
+fn pair_has(name: string) -> bool {
+    for n in g_pair_new {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn pair_is_hoisted(i: int) -> bool {
+    for h in g_hoisted {
+        if h == i {
+            return true
+        }
+    }
+    return false
+}
+
+# g_pos at the { of the loop body; returns the `while` token or -1
+fn pair_scan(var: string) -> int {
+    g_pair_new = []
+    let open = g_pos
+    if not is_sym_at(open, "{") {
+        return -1
+    }
+    let close = close_brace(open)
+    let wpos = -1
+    let wclose = -1
+    let inw = false
+    let outs: array[string] = []
+    let i = open + 1
+    while i < close {
+        let k = g_tk_kind[i]
+        let t = g_tk_text[i]
+        if k == 2 {
+            if t == "while" {
+                if wpos >= 0 {
+                    return -1
+                }
+                wpos = i
+            } else if t != "and" and t != "or" and t != "not" and t != "true" and t != "false" {
+                return -1
+            }
+        } else if k == 5 {
+            if t == "{" {
+                if wpos < 0 or inw or wclose >= 0 {
+                    return -1
+                }
+                inw = true
+            } else if t == "}" {
+                inw = false
+                wclose = i
+            } else if not pair_sym_ok(t) {
+                return -1
+            }
+        } else if k == 1 {
+            if is_sym_at(i + 1, "(") {
+                if t != "float" {
+                    return -1
+                }
+            } else if kind_at(i + 1) == 5 and is_assign_op(tk_at(i + 1)) {
+                let li = find_local(t)
+                if li < 0 and pair_has(t) {
+                    i += 1
+                    continue
+                }
+                if li < 0 {
+                    if find_global(t) >= 0 or find_fn(t) >= 0 or tk_at(i + 1) != "=" {
+                        return -1
+                    }
+                    if not pair_has(t) {
+                        push(g_pair_new, t)
+                    }
+                } else if not pair_is_hoisted(i) {
+                    if wclose < 0 or t == var or pair_has(t) {
+                        return -1
+                    }
+                    push(outs, t)
+                }
+            } else {
+                let li = find_local(t)
+                if li < 0 {
+                    if not pair_has(t) {
+                        return -1
+                    }
+                } else {
+                    let lt = g_lc_type[li]
+                    if lt != "int" and lt != "float" and lt != "bool" {
+                        return -1
+                    }
+                }
+            }
+        } else if k != 3 and k != 7 {
+            return -1
+        }
+        i += 1
+    }
+    if wpos < 0 or wclose < 0 or len(g_pair_new) == 0 {
+        return -1
+    }
+    # what the tail changes must not feed the passes
+    for o in outs {
+        for j in open..wclose {
+            if g_tk_kind[j] == 1 and g_tk_text[j] == o {
+                return -1
+            }
+        }
+    }
+    return wpos
+}
+
+# second copy: new names get a ' and the loop variable reads the next value
+fn pair_rename(var: string, open: int, close: int) {
+    g_pair_at = []
+    g_pair_txt = []
+    for j in open..close {
+        if g_tk_kind[j] == 1 {
+            let t = g_tk_text[j]
+            if t == var or pair_has(t) {
+                push(g_pair_at, j)
+                push(g_pair_txt, t)
+                if t == var {
+                    g_tk_text[j] = "#pb"
+                } else {
+                    g_tk_text[j] = t + "'"
+                }
+            }
+        }
+    }
+}
+
+fn pair_unrename() {
+    for q in 0..len(g_pair_at) {
+        g_tk_text[g_pair_at[q]] = g_pair_txt[q]
+    }
+}
+
+fn pair_part(a: int, b: int) {
+    g_pos = a
+    while g_pos < b {
+        gen_stmt()
+    }
+}
+
+# rax = idx + 1; compare with the limit
+fn pair_test(idx: int, lim: int) {
+    loc_load(0, idx)
+    e_alu_imm(0, 0, 1)
+    e_alu_mem(2, 5, lim)
+}
+
+fn pair_for(var: string, idx: int, lim: int, l_end: int) -> bool {
+    if g_inline_depth != 0 {
+        return false
+    }
+    let open = g_pos
+    let wpos = pair_scan(var)
+    if wpos < 0 {
+        return false
+    }
+    let close = close_brace(open)
+    let wopen = wpos + 1
+    while not is_sym_at(wopen, "{") {
+        wopen += 1
+    }
+    let wclose = close_brace(wopen)
+    let cond = wpos + 1
+    let l_top = new_label()
+    let l_rest = new_label()
+    pair_test(idx, lim)
+    e_jcc(13, l_rest)
+    e_align_loop()
+    place(l_top)
+    let saved = g_lc_n
+    let pb = add_local("#pb", "int")
+    pair_test(idx, lim)
+    loc_store(pb, 0)
+    pair_part(open + 1, wpos)
+    pair_rename(var, open, close)
+    pair_part(open + 1, wpos)
+    pair_unrename()
+    # both passes together while both go on
+    let l_both = new_label()
+    let l_a = new_label()
+    let l_b = new_label()
+    let l_done = new_label()
+    g_pos = cond
+    gen_cond(l_b)
+    pair_rename(var, open, close)
+    g_pos = cond
+    gen_cond(l_a)
+    pair_unrename()
+    e_align_loop()
+    place(l_both)
+    g_pos = wopen
+    gen_block()
+    pair_rename(var, open, close)
+    g_pos = wopen
+    gen_block()
+    pair_unrename()
+    g_pos = cond
+    gen_cond(l_b)
+    pair_rename(var, open, close)
+    g_pos = cond
+    gen_cond_back(l_both, l_a)
+    pair_unrename()
+    # one of them stopped: finish the other alone
+    place(l_a)
+    g_pos = cond
+    gen_while()
+    e_jmp(l_done)
+    place(l_b)
+    pair_rename(var, open, close)
+    g_pos = cond
+    gen_while()
+    pair_unrename()
+    place(l_done)
+    pair_part(wclose + 1, close)
+    pair_rename(var, open, close)
+    pair_part(wclose + 1, close)
+    pair_unrename()
+    g_lc_n = saved
+    if is_reg_local(idx) {
+        e_alu_imm(0, idx - 100000, 2)
+    } else {
+        e_add_mem(5, idx, 2)
+    }
+    pair_test(idx, lim)
+    e_jcc(12, l_top)
+    # an odd pass left over
+    place(l_rest)
+    loc_load(0, idx)
+    e_alu_mem(2, 5, lim)
+    e_jcc(13, l_end)
+    g_pos = open
+    gen_block()
+    return true
 }
 
 # is local `name` changed anywhere in tokens a..b?
@@ -8773,7 +9034,12 @@ fn wt_in(xs: array[string], name: string) -> bool {
 }
 
 fn wt_of(name: string) -> int {
-    let i = wt_index(name)
+    let n = name
+    if len(n) > 1 and slice(n, len(n) - 1, len(n)) == "'" {
+        # the second copy of a paired loop weighs like the first
+        n = slice(n, 0, len(n) - 1)
+    }
+    let i = wt_index(n)
     if i < 0 {
         return 0
     }
