@@ -221,3 +221,32 @@ fn hoist(n: int, w: float) -> float {
     return s
 }
 print(mand(40), prod(5), prod(100), hoist(4, 2.0), hoist(0, 2.0))
+# two passes side by side: odd and even counts, a float total, an empty range
+fn pairs(n: int, lo: int) -> int {
+    total = 0
+    for i in lo..n {
+        a = float(i) * 0.37
+        b = 1.0
+        k = 0
+        while k < 50 and b < 1000.0 + a {
+            b = b * 1.5 + a
+            k += 1
+        }
+        total += k * i
+    }
+    return total
+}
+fn fpairs(n: int) -> float {
+    s = 0.0
+    for i in 0..n {
+        v = float(i)
+        j = 0
+        while j < i {
+            v = v * 0.5 + 1.0
+            j += 1
+        }
+        s += v
+    }
+    return s
+}
+print(pairs(7, 0), pairs(8, 0), pairs(5, 5), pairs(6, 5), fpairs(9), fpairs(10))
