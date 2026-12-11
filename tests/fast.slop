@@ -128,3 +128,96 @@ fn loops(n: int) -> int {
     return total
 }
 print(loops(10), loops(0), loops(57))
+
+# ---- self calls with the number in a register, spare registers ----
+fn fib2(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib2(n - 1) + fib2(n - 2)
+}
+fn trib(n: int) -> int {
+    if n < 3 {
+        return 1
+    }
+    return trib(n - 1) + trib(n - 2) + trib(n - 3)
+}
+fn down(n: int) -> int {
+    if n <= 0 {
+        return 7
+    }
+    if n % 5 == 0 {
+        return down(n - 3) + 1
+    }
+    return down(n - 1) + n % 3
+}
+fn ack(m: int, n: int) -> int {
+    if m == 0 {
+        return n + 1
+    }
+    if n == 0 {
+        return ack(m - 1, 1)
+    }
+    return ack(m - 1, ack(m, n - 1))
+}
+fn fneg(n: int) -> int {
+    if n < -100 {
+        return 1
+    }
+    return fneg(n - 120) + fneg(n - 90)
+}
+print(fib2(0), fib2(1), fib2(2), fib2(30), trib(20), down(50), ack(2, 3), fneg(300))
+
+# ---- loop products, values worked out before the loop ----
+fn mand(w: int) -> int {
+    total = 0
+    for py in 0..w {
+        for px in 0..w {
+            cx = float(px) / float(w) * 3.0 - 2.0
+            cy = float(py) / float(w) * 3.0 - 1.5
+            x = 0.0
+            y = 0.0
+            k = 0
+            while k < 50 and x * x + y * y < 4.0 {
+                t = x * x - y * y + cx
+                y = 2.0 * x * y + cy
+                x = t
+                k += 1
+            }
+            total += k
+        }
+    }
+    return total
+}
+fn prod(n: int) -> float {
+    a = 1.5
+    b = 0.5
+    s = 0.0
+    k = 0
+    while k < n and a * b < 100.0 {
+        s = s + a * b
+        a = a + 1.0
+        s = s + a * b
+        b = b * 1.25
+        s = s + b * a
+        k += 1
+    }
+    return s
+}
+fn hoist(n: int, w: float) -> float {
+    s = 0.0
+    c = 2.0
+    for i in 0..n {
+        h = w * 3.0 + c
+        s = s + h
+        c = c + 1.0
+        g = w * w - 1.0
+        s = s + g
+    }
+    for i in 0..n {
+        e = w / 4.0
+        s = s + e
+    }
+    return s
+}
+print(mand(40), prod(5), prod(100), hoist(4, 2.0), hoist(0, 2.0))
