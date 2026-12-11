@@ -31,6 +31,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: Refresh package lists (the runner's copy can point at removed packages)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q > /dev/null
       - name: Rosetta 2
         if: matrix.slop == 'bin/slop-macos'
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
@@ -108,12 +111,12 @@ jobs:
               export SLOP_NPU_DEVICE=CPU ;;
             bin/slop.exe)
               curl -sSfL -o ort.zip https://github.com/microsoft/onnxruntime/releases/download/v$V/onnxruntime-win-x64-$V.zip
-              unzip -q ort.zip
+              /c/Windows/System32/tar.exe -xf ort.zip
               export SLOP_ONNXRUNTIME=$(cygpath -w $PWD/onnxruntime-win-x64-$V/lib/onnxruntime.dll)
               export SLOP_NPU_DEVICE=CPU ;;
             *)
               curl -sSfL -o qnn.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.qnn/$V/microsoft.ml.onnxruntime.qnn.$V.nupkg
-              unzip -q qnn.zip -d qnn
+              mkdir -p qnn && /c/Windows/System32/tar.exe -xf qnn.zip -C qnn
               export SLOP_ONNXRUNTIME=$(cygpath -w $PWD/qnn/runtimes/win-arm64/native/onnxruntime.dll)
               export SLOP_NPU_DEVICE=QNN-CPU ;;
           esac
