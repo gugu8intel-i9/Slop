@@ -77,6 +77,52 @@ let g_cmp_end: int = -1
 let g_cmp_at: int = -1
 let g_and_jump: int = -1
 let g_f_end: int = -1
+# the last `rax = register` (g_mr_*) and `rax = register + number` (g_ri_*),
+# so a following step can use the register directly
+let g_mr_at: int = -1
+# self-calling number functions may also keep variables in r9-r11 (x9-x11),
+# saved on entry like the others; g_spare_at is where those saves go
+let g_spare_at: int = -1
+let g_spare_owner: array[int] = [-1, -1, -1]
+let g_spare_used: array[int] = [0, 0, 0]
+# statements moved in front of a loop (their first token), skipped in the body
+let g_hoisted: array[int] = []
+# products a * b of float variables that a while condition works out and its
+# body uses again: kept in spare float registers (see pc_setup)
+let g_pc_n: int = 0
+let g_pc_a: array[int] = [0, 0, 0, 0]
+let g_pc_b: array[int] = [0, 0, 0, 0]
+let g_pc_off: array[int] = [0, 0, 0, 0]
+let g_pc_ok: array[int] = [0, 0, 0, 0]
+let g_pc_rec: array[int] = [0, 0, 0, 0]
+let g_pc_mode: int = 0
+let g_pc_depth: int = 0
+# the last plain jump (to drop it when its label lands right after it)
+let g_jmp_end: int = -1
+let g_jmp_lbl: int = -1
+# a self-looping function that starts with `if cond { ... }`: where cond
+# starts, and the labels of this copy's if-body and of the code after it
+let g_guard_cond: int = -1
+# the } of that if when its body is just `return <plain expression>`
+let g_guard_ret: int = -1
+let g_gd_body: int = -1
+let g_gd_after: int = -1
+# `if cond { return x }` first: x is compiled out of the way, at g_gd_b
+let g_gd_b: int = -1
+let g_gd_bpos: int = -1
+let g_gd_lc: int = 0
+let g_gd_done: bool = false
+# self calls with the argument in a register (see begin_function)
+let g_alt_want: bool = false
+let g_alt_lbl: int = -1
+let g_alt_ok: bool = false
+let g_alt_fn: int = -1
+let g_mr_end: int = -1
+let g_mr_src: int = 0
+let g_ri_at: int = -1
+let g_ri_end: int = -1
+let g_ri_src: int = 0
+let g_ri_v: int = 0
 let g_base_start: int = -1
 let g_base_end: int = -1
 let g_base_off: int = 0
@@ -719,9 +765,24 @@ fn new_label() -> int {
 }
 
 fn place(l: int) {
+    if g_jmp_end == g_code_len and g_jmp_lbl == l {
+        # a jump to the very next instruction: drop it
+        if arm() {
+            g_code_len -= 4
+        } else {
+            g_code_len -= 5
+        }
+        pop(g_fx_at)
+        pop(g_fx_kind)
+        pop(g_fx_val)
+        g_cmp_end = -1
+    }
+    g_jmp_end = -1
     g_lbl[l] = g_code_len
     # code can jump here, so xmm0 may not match rax any more
     g_f_end = -1
+    g_mr_end = -1
+    g_ri_end = -1
 }
 
 # records a spot to fill in once addresses are known (see resolve_fixups)
@@ -941,11 +1002,13 @@ fn e_jmp(l: int) {
     if arm() {
         fixup(10, l)
         a32(335544320)
-        return
+    } else {
+        emit(233)
+        fixup(0, l)
+        emit32(0)
     }
-    emit(233)
-    fixup(0, l)
-    emit32(0)
+    g_jmp_end = g_code_len
+    g_jmp_lbl = l
 }
 
 # condition codes (x86 numbering): b 2, ae 3, e 4, ne 5, be 6, a 7, l 12, ge 13, le 14, g 15
@@ -1044,11 +1107,62 @@ fn e_pop(r: int) {
 }
 
 fn e_mov_rr(dst: int, src: int) {
+    let at = g_code_len
     if arm() {
         a_mov(ar(dst), ar(src))
+    } else {
+        emit3(rex(src, dst), 137, 192 + src % 8 * 8 + dst % 8)
+    }
+    if dst == 0 and src != 0 {
+        g_mr_at = at
+        g_mr_end = g_code_len
+        g_mr_src = src
+    }
+}
+
+# d = s + v (v a small signed number), flags not needed afterwards
+fn e_add_ri(d: int, s: int, v: int) {
+    if d == s {
+        if v < 0 {
+            e_alu_imm(1, d, -v)
+        } else {
+            e_alu_imm(0, d, v)
+        }
         return
     }
-    emit3(rex(src, dst), 137, 192 + src % 8 * 8 + dst % 8)
+    if arm() {
+        if v < 0 {
+            a_sub_imm(ar(d), ar(s), -v)
+        } else {
+            a_add_imm(ar(d), ar(s), v)
+        }
+        return
+    }
+    # lea d, [s + v]
+    let mode = 128
+    if v >= -128 and v < 128 {
+        mode = 64
+    }
+    emit3(rex(d, s), 141, mode + d % 8 * 8 + s % 8)
+    if s % 8 == 4 {
+        emit(36)
+    }
+    if mode == 64 {
+        emit((v + 256) % 256)
+    } else {
+        emit32(v)
+    }
+}
+
+# rax was just set to register+number: put it straight into register d instead
+fn ri_redirect(d: int) -> bool {
+    if g_ri_end != g_code_len or g_ri_at < 0 {
+        return false
+    }
+    g_code_len = g_ri_at
+    g_ri_end = -1
+    e_add_ri(d, g_ri_src, g_ri_v)
+    return true
 }
 
 fn e_mov_imm(r: int, v: int) {
@@ -1338,6 +1452,12 @@ fn e_alu_imm(op: int, r: int, v: int) {
         emit32(v)
         return
     }
+    if v >= -128 and v < 128 {
+        # short form: one-byte number
+        emit3(rex(0, r), 131, 192 + op_ext(op) * 8 + r % 8)
+        emit((v + 256) % 256)
+        return
+    }
     if r == 0 {
         let imm_ops = [5, 45, 61, 37, 13, 53]
         emit2(72, imm_ops[op])
@@ -1492,6 +1612,7 @@ fn e_f_from_int(r: int) {
         a32(2657484800 + r)
         return
     }
+    emit3(15, 87, 192 + r * 9)
     emit4(242, 72, 15, 42)
     emit(192 + r)
     emit4(102, 72, 15, 126)
@@ -1937,10 +2058,12 @@ fn fx_copy(d: int, s: int) {
 
 fn loc_load(r: int, off: int) {
     if is_xreg_local(off) {
+        let at = g_code_len
         fx_to_gpr(r, off - 200000)
         if r == 0 {
             g_f_end = g_code_len
             g_f_reg = off - 200000
+            g_f_mov_at = at
         }
         return
     }
@@ -1953,6 +2076,7 @@ fn loc_load(r: int, off: int) {
 
 fn loc_store(off: int, r: int) {
     if is_xreg_local(off) {
+        pc_kill(off)
         if r == 0 and g_f_end == g_code_len {
             fx_copy(off - 200000, g_f_reg)
         } else {
@@ -1961,6 +2085,9 @@ fn loc_store(off: int, r: int) {
         return
     }
     if is_reg_local(off) {
+        if r == 0 and ri_redirect(off - 100000) {
+            return
+        }
         e_mov_rr(off - 100000, r)
     } else {
         e_store(5, off, r)
@@ -1980,6 +2107,7 @@ fn loc_inc(off: int) {
 
 fn loc_set0(off: int) {
     if is_xreg_local(off) {
+        pc_kill(off)
         e_mov_imm(1, 0)
         fx_from_gpr(off - 200000, 1)
         return
@@ -2307,6 +2435,12 @@ fn e_func_enter() -> array[int] {
         for k in 0..5 {
             a32(3573751839)
         }
+        if g_alt_want {
+            g_spare_at = g_code_len
+            for k in 0..3 {
+                a32(3573751839)
+            }
+        }
         return marks
     }
     e_push(5)
@@ -2317,6 +2451,12 @@ fn e_func_enter() -> array[int] {
     push(marks, g_code_len)
     for k in 0..12 {
         emit(144)
+    }
+    if g_alt_want {
+        g_spare_at = g_code_len
+        for k in 0..6 {
+            emit(144)
+        }
     }
     return marks
 }
@@ -2486,6 +2626,27 @@ fn fx_save_stub(marks: array[int], slots: array[int]) {
 }
 
 # 1..7 byte no-op instructions
+# x86: start a loop on a 16-byte boundary when that takes few filler bytes,
+# so the processor fetches the loop in as few pieces as possible
+fn e_align_loop() {
+    if arm() {
+        return
+    }
+    let pad = (16 - g_code_len % 16) % 16
+    if pad == 0 or pad > 10 {
+        return
+    }
+    if pad > 7 {
+        for b in nop_bytes(pad - 7) {
+            emit(b)
+        }
+        pad = 7
+    }
+    for b in nop_bytes(pad) {
+        emit(b)
+    }
+}
+
 fn nop_bytes(n: int) -> array[int] {
     if n == 1 {
         let r = [144]
@@ -2618,6 +2779,16 @@ fn add_local(name: string, t: string) -> int {
                 return set_local(name, t, 100000 + reg)
             }
             k += 1
+        }
+        if promote and t != "float" and g_spare_at >= 0 and g_inline_ok and g_self_lbl >= 0 {
+            for sk in 0..3 {
+                let owner = g_spare_owner[sk]
+                if owner < 0 or owner >= g_lc_n {
+                    g_spare_owner[sk] = g_lc_n
+                    g_spare_used[sk] = 1
+                    return set_local(name, t, 100009 + sk)
+                }
+            }
         }
     }
     let w = words(t)
@@ -2978,6 +3149,23 @@ fn simple_float_operand(level: int) -> bool {
     return false
 }
 fn e_op_simple(op: int) {
+    if g_simple_kind == 1 and (op == 0 or op == 1) and g_mr_end == g_code_len and g_mr_at >= 0 and g_simple_val > -1000000 and g_simple_val < 1000000 and (not arm() or (g_simple_val > -4096 and g_simple_val < 4096)) {
+        # rax = r +/- n in one step
+        let v = g_simple_val
+        if op == 1 {
+            v = -v
+        }
+        let src = g_mr_src
+        g_code_len = g_mr_at
+        g_mr_end = -1
+        g_ri_at = g_code_len
+        e_add_ri(0, src, v)
+        g_ri_end = g_code_len
+        g_ri_src = src
+        g_ri_v = v
+        g_pos += 1
+        return
+    }
     if g_simple_kind == 4 {
         e_alu(op, 0, g_simple_val)
     } else {
@@ -3197,6 +3385,8 @@ fn fx_load_atom(d: int) {
         if arm() {
             a32(2657222656 + 32 + d)
         } else {
+            # clear it first: cvtsi2sd would otherwise wait for the old value
+            emit3(15, 87, 192 + d * 9)
             emit4(242, 72, 15, 42)
             emit(192 + d * 8 + 1)
         }
@@ -3283,6 +3473,14 @@ fn fx_code(op: string) -> int {
 # right-hand operand of op into register d: a plain stack variable is used
 # straight from memory on x86
 fn fx_rhs(op: string, d: int, is_add: bool) {
+    if is_add {
+        let pi = pc_find(g_pos)
+        if pc_use(pi) {
+            g_pos += 3
+            fx_op(op, d - 1, g_pc_off[pi] - 200000)
+            return
+        }
+    }
     let single = fq_var(g_pos) == 1 and not arm()
     if single and is_add and (is_sym_at(g_pos + 1, "*") or is_sym_at(g_pos + 1, "/")) {
         single = false
@@ -3365,6 +3563,22 @@ fn is_two(p: int) -> bool {
 }
 
 fn fx_mul(d: int) {
+    let pi = pc_find(g_pos)
+    if pc_use(pi) {
+        # worked out by the loop condition already
+        fx_copy(d, g_pc_off[pi] - 200000)
+        g_fx_rv[d] = ""
+        g_pos += 3
+        return
+    }
+    if pi >= 0 and g_pc_mode == 1 {
+        fx_un(d)
+        g_pos += 1
+        fx_rhs("*", d + 1, false)
+        fx_copy(g_pc_off[pi] - 200000, d)
+        g_pc_rec[pi] += 1
+        return
+    }
     if is_two(g_pos) and is_sym_at(g_pos + 1, "*") {
         # 2.0 * x is worked out as x + x (the same number, and faster)
         g_pos += 2
@@ -5224,6 +5438,22 @@ fn gen_join(pre: string) -> string {
 fn gen_call(name: string, pre: string) -> string {
     if pre == "" and g_inline_ok and g_inline_depth < g_inline_max and g_self_lbl >= 0 and name == g_self_name and find_local(name) < 0 {
         return gen_inline_self(false)
+    }
+    if pre == "" and g_alt_ok and g_alt_fn >= 0 and name == g_fn_name[g_alt_fn] and find_local(name) < 0 and is_sym_at(g_pos, "(") {
+        # f(x) from inside f: x goes in rdx, straight past the stack load
+        let f = g_alt_fn
+        let pt = g_fn_ptypes[f]
+        g_pos += 1
+        let t = coerce(gen_expr(), pt)
+        if t != pt {
+            err("argument 1 of " + name + " should be " + pt + ", not " + t)
+        }
+        expect(")")
+        if not ri_redirect(2) {
+            e_mov_rr(2, 0)
+        }
+        e_call(g_alt_lbl)
+        return g_fn_ret[f]
     }
     if pre == "" {
         if name == "push" {
@@ -7239,6 +7469,37 @@ fn gen_cond_back(l_true: int, l_false: int) {
 
 # can the loop condition at g_pos be compiled a second time? (plain values,
 # operators and calls only)
+# g_pos at an if condition: the closing } when the block is only
+# `return <names, numbers, operators>` and no else follows; else -1
+fn plain_return_block() -> int {
+    let i = g_pos
+    while not (g_tk_kind[i] == 5 and g_tk_text[i] == "{") {
+        i += 1
+    }
+    if not (g_tk_kind[i + 1] == 2 and g_tk_text[i + 1] == "return") {
+        return -1
+    }
+    i += 2
+    while not (g_tk_kind[i] == 5 and g_tk_text[i] == "}") {
+        let k = g_tk_kind[i]
+        let t = g_tk_text[i]
+        if k == 6 or k == 4 or k == 2 {
+            return -1
+        }
+        if k == 5 and (t == "{" or t == "[" or t == "." or t == "|>" or t == ".." or t == "=" or t == "|" or t == "=>") {
+            return -1
+        }
+        if k == 1 and is_sym_at(i + 1, "(") {
+            return -1
+        }
+        i += 1
+    }
+    if g_tk_kind[i + 1] == 2 and g_tk_text[i + 1] == "else" {
+        return -1
+    }
+    return i
+}
+
 fn cond_repeatable() -> bool {
     let i = g_pos
     let depth = 0
@@ -7333,11 +7594,13 @@ fn store_var(name: string, t: string, declare: bool) {
 fn store_local(off: int, t: string) {
     let w = words(t)
     if w == 1 {
-        if is_xreg_local(off) and g_f_end == g_code_len and g_f_reg == 0 and g_f_mov_at >= 0 and g_code_len - g_f_mov_at == fx_mov_len() {
-            # the value is in xmm0/d0: skip the copy into rax
+        if is_xreg_local(off) and g_f_end == g_code_len and g_f_mov_at >= 0 and g_code_len - g_f_mov_at == fx_mov_len() {
+            # the value is in a float register: skip the copy into rax
+            pc_kill(off)
+            let fr = g_f_reg
             g_code_len = g_f_mov_at
             g_f_end = -1
-            fx_copy(off - 200000, 0)
+            fx_copy(off - 200000, fr)
             return
         }
         loc_store(off, 0)
@@ -7527,8 +7790,33 @@ fn gen_assign() {
 
 fn gen_if() {
     let l_else = new_label()
+    let guard = g_pos == g_guard_cond and g_self_lbl >= 0 and g_inline_ok and g_gd_body == -1 and g_gd_b == -1
+    if guard and g_guard_ret > 0 {
+        # jump out to the return only when cond holds; it is placed later
+        let l_b = new_label()
+        let l_after = new_label()
+        gen_cond_back(l_b, l_after)
+        e_align_loop()
+        place(l_after)
+        g_gd_b = l_b
+        g_gd_bpos = g_pos
+        g_gd_after = l_after
+        g_gd_lc = g_lc_n
+        g_gd_done = false
+        g_pos = g_guard_ret + 1
+        return
+    }
     gen_cond(l_else)
+    let l_body = -1
+    if guard {
+        l_body = new_label()
+        place(l_body)
+    }
     gen_block()
+    if guard and not is_kw("else") {
+        g_gd_body = l_body
+        g_gd_after = l_else
+    }
     if is_kw("else") {
         g_pos += 1
         let l_end = new_label()
@@ -7557,6 +7845,159 @@ fn push_loop(l_break: int, l_cont: int) {
     g_loop_n += 1
 }
 
+# offset of the float variable at token p when it lives in a float register
+fn pc_var_off(p: int) -> int {
+    if fq_var(p) != 1 {
+        return -1
+    }
+    let off = g_lc_off[find_local(g_tk_text[p])]
+    if is_xreg_local(off) {
+        return off
+    }
+    return -1
+}
+
+# the entry for `a * b` at token p (a whole term), or -1
+fn pc_find(p: int) -> int {
+    if g_pc_n == 0 or g_pc_mode == 0 or g_tk_kind[p] != 1 or not is_sym_at(p + 1, "*") {
+        return -1
+    }
+    let ns = tk_at(p + 3)
+    if kind_at(p + 3) == 5 and (ns == "*" or ns == "/" or ns == "(" or ns == "[" or ns == ".") {
+        return -1
+    }
+    let a = pc_var_off(p)
+    let b = pc_var_off(p + 2)
+    if a < 0 or b < 0 {
+        return -1
+    }
+    for i in 0..g_pc_n {
+        if (g_pc_a[i] == a and g_pc_b[i] == b) or (g_pc_a[i] == b and g_pc_b[i] == a) {
+            return i
+        }
+    }
+    return -1
+}
+
+# entry i can stand in for the product here
+fn pc_use(i: int) -> bool {
+    return i >= 0 and g_pc_mode == 2 and g_pc_ok[i] == 1 and g_inline_depth == g_pc_depth
+}
+
+# a float register variable changed: products made from it are stale
+fn pc_kill(off: int) {
+    for i in 0..g_pc_n {
+        if g_pc_a[i] == off or g_pc_b[i] == off {
+            g_pc_ok[i] = 0
+        }
+    }
+}
+
+# g_pos at a while condition. Find its products of two float register
+# variables, when the condition always works them all out before the body
+# runs (only `and`) and the body has no loops or nested functions.
+fn pc_setup() {
+    g_pc_n = 0
+    g_pc_mode = 0
+    let i = g_pos
+    let depth = 0
+    let found: array[int] = []
+    while true {
+        let k = g_tk_kind[i]
+        let t = g_tk_text[i]
+        if k == 6 {
+            return
+        }
+        if k == 5 and t == "{" and depth == 0 {
+            break
+        }
+        if k == 5 and (t == "(" or t == "[") {
+            depth += 1
+        }
+        if k == 5 and (t == ")" or t == "]") {
+            depth -= 1
+        }
+        if (k == 2 and t != "and" and t != "not" and t != "true" and t != "false") or (k == 5 and (t == "||" or t == "{" or t == "|")) {
+            return
+        }
+        if k == 1 and is_sym_at(i + 1, "*") and len(found) < 8 {
+            let a = pc_var_off(i)
+            let b = pc_var_off(i + 2)
+            let ns = tk_at(i + 3)
+            let whole = not (kind_at(i + 3) == 5 and (ns == "*" or ns == "/" or ns == "(" or ns == "[" or ns == "."))
+            let pv = tk_at(i - 1)
+            if kind_at(i - 1) == 5 and (pv == "*" or pv == "/") {
+                whole = false
+            }
+            if a >= 0 and b >= 0 and whole {
+                push(found, a)
+                push(found, b)
+            }
+        }
+        i += 1
+    }
+    if len(found) == 0 {
+        return
+    }
+    # the body: no loops, functions or tasks
+    let open = i
+    let close = close_brace(open)
+    for j in open..close {
+        let t = g_tk_text[j]
+        if g_tk_kind[j] == 2 and (t == "while" or t == "for" or t == "loop" or t == "fn" or t == "spawn" or t == "async" or t == "parallel") {
+            return
+        }
+    }
+    let n = 0
+    let f = 0
+    while f < len(found) and n < 4 {
+        let dup = false
+        for e in 0..n {
+            if (g_pc_a[e] == found[f] and g_pc_b[e] == found[f + 1]) or (g_pc_a[e] == found[f + 1] and g_pc_b[e] == found[f]) {
+                dup = true
+            }
+        }
+        if not dup {
+            let off = add_local("#pc" + str(n), "float")
+            if not is_xreg_local(off) {
+                f = len(found)
+                continue
+            }
+            g_pc_a[n] = found[f]
+            g_pc_b[n] = found[f + 1]
+            g_pc_off[n] = off
+            g_pc_ok[n] = 0
+            g_pc_rec[n] = 0
+            n += 1
+        }
+        f += 2
+    }
+    g_pc_n = n
+    g_pc_depth = g_inline_depth
+}
+
+# the } that closes the { at p
+fn close_brace(p: int) -> int {
+    let depth = 0
+    let i = p
+    while true {
+        if g_tk_kind[i] == 6 {
+            return i
+        }
+        if is_sym_at(i, "{") {
+            depth += 1
+        }
+        if is_sym_at(i, "}") {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return i
+}
+
 fn gen_while() {
     let l_top = new_label()
     let l_end = new_label()
@@ -7565,15 +8006,42 @@ fn gen_while() {
         let cond_at = g_pos
         let l_body = new_label()
         let l_cont = new_label()
+        let s_pcn = g_pc_n
+        let s_pcm = g_pc_mode
+        g_pc_n = 0
+        if g_inline_depth == 0 {
+            pc_setup()
+        }
+        let pcn = g_pc_n
+        g_pc_mode = 1
         gen_cond(l_end)
+        for i in 0..pcn {
+            if g_pc_rec[i] > 0 {
+                g_pc_ok[i] = 1
+            }
+        }
+        e_align_loop()
         place(l_body)
         push_loop(l_end, l_cont)
+        g_pc_mode = 2
         gen_block()
         g_loop_n -= 1
         let after = g_pos
         place(l_cont)
         g_pos = cond_at
+        g_pc_n = pcn
+        g_pc_mode = 1
+        for i in 0..pcn {
+            g_pc_rec[i] = 0
+        }
         gen_cond_back(l_body, l_end)
+        for i in 0..pcn {
+            if g_pc_ok[i] == 1 and g_pc_rec[i] == 0 {
+                err("internal: loop condition product not kept")
+            }
+        }
+        g_pc_n = s_pcn
+        g_pc_mode = s_pcm
         g_pos = after
         place(l_end)
         return
@@ -7671,14 +8139,21 @@ fn gen_for() {
             var_off = add_local(var, "string")
         }
     }
-    place(l_top)
-    loc_load(0, idx)
+    let n_hoist = len(g_hoisted)
     if mode == 0 {
+        hoist_from_body(var)
+        # test once here, then at the bottom of each pass
+        loc_load(0, idx)
         e_alu_mem(2, 5, lim)
-    } else {
-        e_alu_mem(2, 5, src + 8)
+        e_jcc(13, l_end)
+        e_align_loop()
     }
-    e_jcc(13, l_end)
+    place(l_top)
+    if mode != 0 {
+        loc_load(0, idx)
+        e_alu_mem(2, 5, src + 8)
+        e_jcc(13, l_end)
+    }
     if mode == 0 and not alias {
         loc_store(var_off, 0)
     }
@@ -7697,9 +8172,125 @@ fn gen_for() {
     g_loop_n -= 1
     place(l_next)
     loc_inc(idx)
-    e_jmp(l_top)
+    if mode == 0 {
+        loc_load(0, idx)
+        e_alu_mem(2, 5, lim)
+        e_jcc(12, l_top)
+    } else {
+        e_jmp(l_top)
+    }
     place(l_end)
+    while len(g_hoisted) > n_hoist {
+        pop(g_hoisted)
+    }
     g_lc_n = saved_n
+}
+
+# is local `name` changed anywhere in tokens a..b?
+fn written_in(name: string, a: int, b: int) -> bool {
+    for j in a..b {
+        if g_tk_kind[j] == 1 and g_tk_text[j] == name {
+            let nx = tk_at(j + 1)
+            if kind_at(j + 1) == 5 and (is_assign_op(nx) or nx == ",") {
+                return true
+            }
+            let pv = tk_at(j - 1)
+            if kind_at(j - 1) == 2 and (pv == "for" or pv == "let") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+# g_pos at the { of a range loop over `var`. A statement `v = <float sum>` at
+# the top of the body, made only from numbers and locals the loop never
+# changes, gives the same value every pass: work it out once, before the loop.
+fn hoist_from_body(var: string) {
+    let open = g_pos
+    if not is_sym_at(open, "{") {
+        return
+    }
+    let close = close_brace(open)
+    for j in open..close {
+        let t = g_tk_text[j]
+        if g_tk_kind[j] == 2 and (t == "fn" or t == "spawn" or t == "async" or t == "parallel") {
+            return
+        }
+        if g_tk_kind[j] == 1 and t == "addr_of" {
+            return
+        }
+    }
+    let depth = 0
+    let i = open + 1
+    while i < close {
+        let t = g_tk_text[i]
+        if g_tk_kind[i] == 5 and (t == "{" or t == "(" or t == "[") {
+            depth += 1
+        }
+        if g_tk_kind[i] == 5 and (t == "}" or t == ")" or t == "]") {
+            depth -= 1
+        }
+        if depth == 0 and g_tk_kind[i] == 1 and is_sym_at(i + 1, "=") and hoistable(i, open, close, var) {
+            let sp = g_pos
+            g_pos = i
+            gen_stmt()
+            g_pos = sp
+            push(g_hoisted, i)
+        }
+        i += 1
+    }
+}
+
+fn hoistable(i: int, open: int, close: int, var: string) -> bool {
+    let name = g_tk_text[i]
+    if find_local(name) >= 0 or find_global(name) >= 0 or find_fn(name) >= 0 {
+        return false
+    }
+    # the statement must start one: after { or } or the end of an expression
+    let pv = tk_at(i - 1)
+    if kind_at(i - 1) == 5 and pv != "{" and pv != "}" and pv != ")" and pv != "]" {
+        return false
+    }
+    if kind_at(i - 1) == 2 or kind_at(i - 1) == 1 and false {
+        return false
+    }
+    for j in open..close {
+        if j != i and g_tk_kind[j] == 1 and g_tk_text[j] == name {
+            let nx = tk_at(j + 1)
+            if kind_at(j + 1) == 5 and (is_assign_op(nx) or nx == ",") {
+                return false
+            }
+            let pj = tk_at(j - 1)
+            if kind_at(j - 1) == 2 and (pj == "for" or pj == "let") {
+                return false
+            }
+            if j < i {
+                return false
+            }
+        }
+    }
+    g_fq_ops = 0
+    let q = fq_add(i + 2, 0)
+    if q < 0 or g_fq_ops == 0 {
+        return false
+    }
+    let nk = kind_at(q)
+    if nk == 5 and not is_sym_at(q, "}") {
+        return false
+    }
+    if nk != 1 and nk != 2 and nk != 5 {
+        return false
+    }
+    for j in i + 2..q {
+        if g_tk_kind[j] == 1 and g_tk_text[j] != "float" {
+            let n = g_tk_text[j]
+            if n == var or find_local(n) < 0 or written_in(n, open, close) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 fn gen_match() {
@@ -7832,6 +8423,16 @@ fn gen_return() {
 
 fn gen_stmt() {
     let k = kind()
+    if k == 1 and len(g_hoisted) > 0 and is_sym_at(g_pos + 1, "=") {
+        for h in g_hoisted {
+            if h == g_pos {
+                # already worked out in front of the loop
+                g_fq_ops = 0
+                g_pos = fq_add(g_pos + 2, 0)
+                return
+            }
+        }
+    }
     if k == 1 and tk() == "gpu" and kind_at(g_pos + 1) == 2 and tk_at(g_pos + 1) == "for" and find_local("gpu") < 0 and find_global("gpu") < 0 {
         gen_gpu_for()
         return
@@ -8019,7 +8620,31 @@ fn collect_all(from: int) {
 
 
 fn begin_function(label: int, no_frame: bool) -> array[int] {
+    if not arm() and not no_frame {
+        # functions start on 16-byte boundaries (the filler is never run)
+        while g_code_len % 16 != 0 {
+            emit(204)
+        }
+    }
     place(label)
+    g_spare_at = -1
+    for k in 0..3 {
+        g_spare_owner[k] = -1
+        g_spare_used[k] = 0
+    }
+    g_alt_lbl = -1
+    g_alt_ok = false
+    if g_alt_want {
+        # a second way in, for calls from the function itself: the one
+        # parameter comes in rdx (x2) instead of on the stack
+        if arm() {
+            a_ldst(true, ar(2), 28, 0)
+        } else {
+            e_load(2, 4, 8)
+        }
+        g_alt_lbl = new_label()
+        place(g_alt_lbl)
+    }
     # frame size and saved registers are filled in once the body is compiled
     let marks = e_func_enter()
     # the memory-frame prologue, when needed, runs from the stub after the
@@ -8047,6 +8672,39 @@ fn begin_function(label: int, no_frame: bool) -> array[int] {
     return marks
 }
 
+# save the spare registers the function used (entry) and restore them (here)
+fn spare_saves() {
+    if g_spare_at < 0 {
+        return
+    }
+    let at = g_spare_at
+    for k in 0..3 {
+        if g_spare_used[k] == 1 {
+            if arm() {
+                patch32(at, 4162817024 + 28 * 32 + ar(9 + k))
+                at += 4
+            } else {
+                g_code[at] = 65
+                g_code[at + 1] = 81 + k
+                at += 2
+            }
+        }
+    }
+    if not arm() and at < g_spare_at + 6 {
+        for b in nop_bytes(g_spare_at + 6 - at) {
+            g_code[at] = b
+            at += 1
+        }
+    }
+    let k = 2
+    while k >= 0 {
+        if g_spare_used[k] == 1 {
+            e_pop(9 + k)
+        }
+        k -= 1
+    }
+}
+
 fn end_function(marks: array[int]) {
     if g_self_lbl >= 0 and g_lbl[g_self_reset] == -2 {
         if g_cur_framed and not g_cur_raw {
@@ -8069,6 +8727,7 @@ fn end_function(marks: array[int]) {
     if size % 16 != 0 {
         size += 16 - size % 16
     }
+    spare_saves()
     e_func_leave(marks, size, g_reg_used)
     fx_save_stub(marks, slots)
 }
@@ -8347,6 +9006,16 @@ fn plan_self_loop(f: int) {
         g_self_reset = new_label()
         g_body_open = open
         g_inline_ok = self_inline_ok(open)
+        g_guard_cond = -1
+        if g_tk_kind[open + 1] == 2 and g_tk_text[open + 1] == "if" {
+            let sp = g_pos
+            g_pos = open + 2
+            if cond_repeatable() {
+                g_guard_cond = open + 2
+                g_guard_ret = plain_return_block()
+            }
+            g_pos = sp
+        }
         # small bodies with one or two calls of f go three copies deep
         g_inline_max = 1
         let calls = 0
@@ -8422,6 +9091,14 @@ fn gen_inline_self(into_acc: bool) -> string {
     let s_n = g_lc_n
     let s_loops = g_loop_n
     let s_inl = g_inl_acc
+    let s_gb = g_gd_body
+    let s_ga = g_gd_after
+    let s_b = g_gd_b
+    let s_bpos = g_gd_bpos
+    let s_blc = g_gd_lc
+    let s_bdone = g_gd_done
+    g_gd_body = -1
+    g_gd_b = -1
     let base = g_lc_n
     g_force_reg = true
     for i in 0..n {
@@ -8452,6 +9129,7 @@ fn gen_inline_self(into_acc: bool) -> string {
         g_tk_text[sp] = "+"
     }
     gen_block()
+    gd_finish()
     for sp in g_semis {
         g_tk_text[sp] = ";"
     }
@@ -8462,6 +9140,12 @@ fn gen_inline_self(into_acc: bool) -> string {
     g_self_reset = s_reset
     g_acc_off = s_acc
     g_inl_acc = s_inl
+    g_gd_body = s_gb
+    g_gd_after = s_ga
+    g_gd_b = s_b
+    g_gd_bpos = s_bpos
+    g_gd_lc = s_blc
+    g_gd_done = s_bdone
     g_param_base = s_base
     g_lc_n = s_n
     g_loop_n = s_loops
@@ -8493,6 +9177,14 @@ fn close_of(p: int) -> int {
 fn acc_add_rax(into_acc: bool) {
     let off = g_acc_off
     if is_reg_local(off) and not is_xreg_local(off) {
+        if into_acc and g_mr_end == g_code_len and g_mr_at >= 0 {
+            # acc += r directly, without going through rax
+            let src = g_mr_src
+            g_code_len = g_mr_at
+            g_mr_end = -1
+            e_alu(0, off - 100000, src)
+            return
+        }
         if into_acc {
             e_alu(0, off - 100000, 0)
         } else {
@@ -8508,6 +9200,27 @@ fn acc_add_rax(into_acc: bool) {
     } else {
         loc_load(1, off)
         e_op_rcx(0)
+    }
+}
+
+# compile the deferred `return x` of the leading if here
+fn gd_emit_b() {
+    g_gd_done = true
+    place(g_gd_b)
+    let sp = g_pos
+    let s_lc = g_lc_n
+    g_lc_n = g_gd_lc
+    g_pos = g_gd_bpos
+    gen_block()
+    g_lc_n = s_lc
+    g_pos = sp
+}
+
+# end of a body: the deferred return, if nothing placed it yet
+fn gd_finish() {
+    if g_gd_b >= 0 and not g_gd_done {
+        e_jmp(g_cur_epi)
+        gd_emit_b()
     }
 }
 
@@ -8543,6 +9256,27 @@ fn gen_self_jump() {
         }
         loc_store(g_lc_off[g_param_base + i], 0)
         i -= 1
+    }
+    if g_gd_b >= 0 {
+        let sp = g_pos
+        g_pos = g_guard_cond
+        gen_cond(g_gd_after)
+        g_pos = sp
+        if g_gd_done {
+            e_jmp(g_gd_b)
+        } else {
+            gd_emit_b()
+        }
+        return
+    }
+    if g_gd_body >= 0 {
+        # test the leading `if` here, so the loop runs on one taken branch
+        let sp = g_pos
+        g_pos = g_guard_cond
+        gen_cond(g_gd_after)
+        g_pos = sp
+        e_jmp(g_gd_body)
+        return
     }
     e_jmp(g_self_reset)
 }
@@ -8590,7 +9324,12 @@ fn promote_params() {
             if ok and g_reg_owner[k] < 0 {
                 g_reg_owner[k] = p
                 g_reg_used[k] = 1
-                e_load(regs[k], 5, off)
+                if p == 0 and g_alt_lbl >= 0 {
+                    e_mov_rr(regs[k], 2)
+                    g_alt_ok = true
+                } else {
+                    e_load(regs[k], 5, off)
+                }
                 g_lc_off[p] = 100000 + regs[k]
                 ok = false
             }
@@ -8598,11 +9337,42 @@ fn promote_params() {
     }
 }
 
+# one whole-number parameter, calls itself, nothing nested inside
+fn alt_entry_ok(f: int) -> bool {
+    let name = g_fn_name[f]
+    if starts_with_s(name, "__") or g_fn_pnames[f] == "" or len(split(g_fn_pnames[f], ",")) != 1 {
+        return false
+    }
+    let pt = g_fn_ptypes[f]
+    if pt != "int" and pt != "bool" {
+        return false
+    }
+    let rt = g_fn_ret[f]
+    if words(rt) != 1 or has_heap(rt) {
+        return false
+    }
+    fn_body_range(g_fn_tok[f])
+    let self = false
+    for i in g_body_from..g_body_to {
+        let t = g_tk_text[i]
+        if g_tk_kind[i] == 2 and (t == "fn" or t == "spawn" or t == "async" or t == "parallel") and i > g_body_from {
+            return false
+        }
+        if g_tk_kind[i] == 1 and t == name and i > g_body_from + 1 and is_sym_at(i + 1, "(") {
+            self = true
+        }
+    }
+    return self
+}
+
 fn compile_fn(f: int) {
     g_fn_state[f] = 2
     g_pos = g_fn_tok[f]
     let name = g_fn_name[f]
+    g_alt_want = alt_entry_ok(f)
     let marks = begin_function(g_fn_label[f], starts_with_s(name, "__"))
+    g_alt_want = false
+    g_alt_fn = f
     fn_body_range(g_pos)
     weigh_names("")
     g_in_top = false
@@ -8657,6 +9427,10 @@ fn compile_fn(f: int) {
         g_pos += 1
     }
     g_self_lbl = -1
+    g_guard_cond = -1
+    g_guard_ret = -1
+    g_gd_body = -1
+    g_gd_b = -1
     g_param_base = 0
     g_nparams = len(pnames)
     g_inline_depth = 0
@@ -8672,6 +9446,7 @@ fn compile_fn(f: int) {
         place(g_self_lbl)
     }
     gen_block()
+    gd_finish()
     if g_self_lbl >= 0 {
         g_lbl[g_self_reset] = -2
     }
@@ -9228,7 +10003,8 @@ fn build_elf() {
     if len(g_imp_name) > 224 {
         err("too many imported functions")
     }
-    let hdr = 64 + nph * 56
+    # code starts on a 16-byte boundary (see e_align_loop)
+    let hdr = align_up(64 + nph * 56, 16)
     let ro_off = align_up(hdr + g_code_len, 8)
     let file_size = ro_off + len(g_ro)
     # the loader's tables, after the read-only data
@@ -9306,6 +10082,7 @@ fn build_elf() {
         o_phdr_at(2, 4, dyn_off, base + dyn_off, dyn_size, 8)
     }
     o_phdr(1685382481, 6, 0, 0, 0, 16)
+    o_pad_to(hdr)
     o_code_and_ro(ro_off)
     if not dynamic {
         return
