@@ -3132,7 +3132,7 @@ fn __gw_open(title: string, w: int, h: int) -> bool {
     }
     # the outside size that gives this inside size
     style = 13565952 + 268435456
-    r = __alloc_bytes(16)
+    r = (__alloc_bytes(24) + 7) & -8
     __store32(r, 0)
     __store32(r + 4, 0)
     __store32(r + 8, __g_w)
@@ -3175,7 +3175,7 @@ fn __gw_title(s: string) {
 
 # the inside size now; a new picture when it changed
 fn __gw_size() {
-    r = __alloc_bytes(16)
+    r = (__alloc_bytes(24) + 7) & -8
     __memzero(r, 16)
     __ccall_ptr(__gw_fn(5), __gw_hwnd, r)
     w = __i32(__load32(r + 8))
@@ -3258,7 +3258,7 @@ fn __gw_message(msg: int, wp: int, lp: int) {
     if msg == 512 {
         __g_feed_mouse(__gw_x(lp), __gw_y(lp), 0, false)
         if not __gw_tracking {
-            t = __alloc_bytes(24)
+            t = (__alloc_bytes(32) + 7) & -8
             __memzero(t, 24)
             __store32(t, 24)
             __store32(t + 4, 2)
@@ -3430,7 +3430,9 @@ fn __gw_vk_name(vk: int) -> string {
 # UTF-8 text -> UTF-16 with a 0 at the end (for the W functions)
 fn __gw_wide(s: string) -> int {
     n = len(s)
-    p = __alloc_bytes(n * 2 + 2)
+    # Windows wants text at an even address (else error 998)
+    p = __alloc_bytes(n * 4 + 16)
+    p = (p + 7) & -8
     k = 0
     i = 0
     while i < n {
