@@ -266,7 +266,8 @@ fn __sn_dht(pin: int, kind: int) -> array[int] {
     for i in 0..5 {
         push(out, __load8(p + i))
     }
-    if ((out[0] + out[1] + out[2] + out[3]) & 255) != out[4] {
+    # all 0s also passes the checksum: a stuck line, not a reading
+    if ((out[0] + out[1] + out[2] + out[3]) & 255) != out[4] or (out[0] | out[1] | out[2] | out[3]) == 0 {
         empty: array[int] = []
         return empty
     }
@@ -332,7 +333,9 @@ fn ds18b20_read(pin: int) -> Weather {
     for i in 0..9 {
         push(b, __syscall(1093, pin) & 255)
     }
-    if __sn_ow_crc(b) != b[8] {
+    # a stuck line reads all 0s (whose checksum is 0 too): the real chip
+    # always has the low 5 bits of its setup byte set
+    if __sn_ow_crc(b) != b[8] or (b[4] & 31) != 31 {
         return __sn_bad_weather()
     }
     return Weather(true, float(__sn_s16(b[0] | (b[1] << 8))) / 16.0, 0.0, 0.0)
