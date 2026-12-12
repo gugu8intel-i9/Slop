@@ -1,0 +1,21 @@
+# A sensor loop at top level: each pass's values must be freed, so it
+# runs for ever in a small heap (the tests build it with 24 KB).
+use "sensors"
+i2c_open(0, 21, 22, 400000)
+bme = bme280_open(0, 0x76)
+log: array[string] = []
+n = 0
+while n < 100000 {
+    w = bme280_read(bme)
+    s = "t=" + str(w.temp_c) + " h=" + str(w.humidity)
+    if n % 25000 == 0 {
+        print(n, s)
+        push(log, s)
+    }
+    n += 1
+}
+for line in log {
+    words = split(line, " ")
+    print(len(words), words[0])
+}
+print("done", len(log))

@@ -70,6 +70,8 @@ let g_in_top: bool = false
 let g_brk: array[int] = []
 let g_cont: array[int] = []
 let g_loop_n: int = 0
+# top-level names that live only inside one pass of a loop (see tw_names)
+let g_tw_names: array[string] = []
 let g_want: string = ""
 let g_lit_start: int = -1
 let g_lit_end: int = -1
@@ -7912,6 +7914,10 @@ fn store_var(name: string, t: string, declare: bool) {
         store_global(gi, t)
         return
     }
+    if g_in_top and tw_has(g_tw_names, name) {
+        store_local(add_local(name, t), t)
+        return
+    }
     if g_in_top {
         store_global(add_global(name, t), t)
         return
@@ -8389,9 +8395,134 @@ fn close_brace(p: int) -> int {
     return i
 }
 
+# ---------- top-level loops: give back each pass's temporaries ----------
+# At top level every stored value is copied to the long-lived bucket, so what
+# a pass leaves in the working bucket is garbage. Each pass of a top-level loop
+# ends by rewinding the bucket to where the loop started.
+fn tw_ok(lc: int) -> bool {
+    if not g_in_top or g_inline_depth > 0 {
+        return false
+    }
+    let open = g_pos
+    while not is_sym_at(open, "{") {
+        open += 1
+    }
+    let close = close_brace(open)
+    for j in open..close {
+        let t = g_tk_text[j]
+        if g_tk_kind[j] == 2 and (t == "fn" or t == "spawn" or t == "async" or t == "parallel" or t == "defer") {
+            return false
+        }
+        if g_tk_kind[j] == 1 {
+            if t == "addr_of" or t == "__alloc" or t == "__alloc_bytes" or t == "__bump" {
+                return false
+            }
+            # an older local holding heap values could keep a pointer into the pass
+            let li = find_local(t)
+            if li >= 0 and li < lc and has_heap(g_lc_type[li]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+# Names set first thing in the loop body and used nowhere else in the program
+# hold nothing from one pass to the next: they become locals of the pass
+# instead of globals, so their old values are freed with the pass.
+fn tw_names() -> int {
+    let open = g_pos
+    while not is_sym_at(open, "{") {
+        open += 1
+    }
+    let close = close_brace(open)
+    let added = 0
+    let seen: array[string] = []
+    let depth = 0
+    let i = open + 1
+    while i < close {
+        let t = g_tk_text[i]
+        if g_tk_kind[i] == 5 and (t == "{" or t == "(" or t == "[") {
+            depth += 1
+        }
+        if g_tk_kind[i] == 5 and (t == "}" or t == ")" or t == "]") {
+            depth -= 1
+        }
+        if g_tk_kind[i] == 1 and not tw_has(seen, t) {
+            push(seen, t)
+            let after_let = g_tk_kind[i - 1] == 2 and g_tk_text[i - 1] == "let"
+            let starts = is_sym_at(i + 1, "=") or (after_let and is_sym_at(i + 1, ":"))
+            if depth == 0 and starts and find_local(t) < 0 and find_global(t) < 0 and find_fn(t) < 0 and tw_only_in(t, open, close) {
+                push(g_tw_names, t)
+                added += 1
+            }
+        }
+        i += 1
+    }
+    return added
+}
+
+# is name used only between tokens open and close?
+fn tw_only_in(name: string, open: int, close: int) -> bool {
+    # other files (libraries) cannot know this program's names
+    let n = len(g_tk_text)
+    let f = token_file(open)
+    for j in 0..n {
+        if (j < open or j > close) and g_tk_kind[j] == 1 and g_tk_text[j] == name and token_file(j) == f {
+            return false
+        }
+    }
+    return true
+}
+
+fn tw_has(list: array[string], name: string) -> bool {
+    for x in list {
+        if x == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn tw_drop(added: int) {
+    for k in 0..added {
+        pop(g_tw_names)
+    }
+}
+
+# remember the working bucket's bump pointer in a fresh hidden slot
+fn tw_mark() -> int {
+    let slot = a_globals() + g_gl_next
+    g_gl_next += 8
+    e_cur_bucket_rcx()
+    e_lea_data(6, a_bump())
+    e_load_idx(0, 6, 1)
+    e_store_abs(slot, 0)
+    return slot
+}
+
+# rewind the working bucket to the slot's mark and zero what was given back
+fn tw_wipe(slot: int) {
+    e_cur_bucket_rcx()
+    e_load_abs(7, slot)
+    e_lea_data(6, a_bump())
+    e_load_idx(2, 6, 1)
+    e_store_idx(6, 1, 7)
+    e_mov_rr(1, 2)
+    e_alu(1, 1, 7)
+    e_memzero()
+}
+
 fn gen_while() {
     let l_top = new_label()
     let l_end = new_label()
+    let tw = -1
+    let tw_lc = g_lc_n
+    let tw_n = 0
+    if tw_ok(g_lc_n) {
+        tw = tw_mark()
+        tw_n = tw_names()
+    }
     if cond_repeatable() {
         # test once on entry, then at the bottom of each pass
         let cond_at = g_pos
@@ -8419,6 +8550,9 @@ fn gen_while() {
         g_loop_n -= 1
         let after = g_pos
         place(l_cont)
+        if tw >= 0 {
+            tw_wipe(tw)
+        }
         g_pos = cond_at
         g_pc_n = pcn
         g_pc_mode = 1
@@ -8435,15 +8569,27 @@ fn gen_while() {
         g_pc_mode = s_pcm
         g_pos = after
         place(l_end)
+        tw_drop(tw_n)
+        g_lc_n = tw_lc
         return
     }
     place(l_top)
     gen_cond(l_end)
-    push_loop(l_end, l_top)
+    let l_cont = l_top
+    if tw >= 0 {
+        l_cont = new_label()
+    }
+    push_loop(l_end, l_cont)
     gen_block()
     g_loop_n -= 1
+    if tw >= 0 {
+        place(l_cont)
+        tw_wipe(tw)
+    }
     e_jmp(l_top)
     place(l_end)
+    tw_drop(tw_n)
+    g_lc_n = tw_lc
 }
 
 # is the loop variable assigned (or its address taken) in the loop body?
@@ -8545,6 +8691,14 @@ fn gen_for() {
         loc_load(0, idx)
         e_alu_mem(2, 5, lim)
         e_jcc(13, l_end)
+    }
+    let tw = -1
+    let tw_n = 0
+    if tw_ok(saved_n) {
+        tw = tw_mark()
+        tw_n = tw_names()
+    }
+    if mode == 0 {
         e_align_loop()
     }
     place(l_top)
@@ -8570,6 +8724,9 @@ fn gen_for() {
     gen_block()
     g_loop_n -= 1
     place(l_next)
+    if tw >= 0 {
+        tw_wipe(tw)
+    }
     loc_inc(idx)
     if mode == 0 {
         loc_load(0, idx)
@@ -8579,6 +8736,7 @@ fn gen_for() {
         e_jmp(l_top)
     }
     place(l_end)
+    tw_drop(tw_n)
     while len(g_hoisted) > n_hoist {
         pop(g_hoisted)
     }
@@ -10809,6 +10967,10 @@ fn o_code_and_ro(ro_at: int) {
 }
 
 fn bss_size() -> int {
+    if g_mcu > 0 {
+        # boards have little RAM: no rounding up to whole pages
+        return align_up(a_globals() + g_gl_next, 16)
+    }
     return align_up(a_globals() + g_gl_next, 4096)
 }
 
@@ -12951,6 +13113,10 @@ fn build_c() -> string {
         if g_cx_unk {
             push(g_cx_bad, "0x" + cx_hex32(w) + " at " + int_to_string(pc))
             c = "slop_trap();"
+        }
+        if starts_with(c, "x28=(x28-") {
+            # a function makes room for its values: stop cleanly when the stack is full
+            c = c + "SLOP_STACK_CHECK(x28);"
         }
         if line != "" or c != "" {
             push(out, line + c + "\n")
