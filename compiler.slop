@@ -12995,7 +12995,7 @@ fn write_c_output(path: string) {
         make_dir(dir + "/main")
         cx_write(dir + "/CMakeLists.txt", "# Made by the Slop compiler. Build: idf.py set-target esp32 && idf.py build flash monitor\ncmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(" + name + ")\n")
         cx_write(dir + "/sdkconfig.defaults", embed("runtime/esp32_sdkconfig.txt"))
-        cx_write(dir + "/main/CMakeLists.txt", "idf_component_register(SRCS \"slop_program.c\" INCLUDE_DIRS \".\"\n    REQUIRES driver esp_timer esp_adc esp_wifi esp_netif esp_event nvs_flash lwip)\n# the program is machine-made C: quiet, and built for speed\ntarget_compile_options(${COMPONENT_LIB} PRIVATE -w -O2)\n")
+        cx_write(dir + "/main/CMakeLists.txt", "idf_component_register(SRCS \"slop_program.c\" INCLUDE_DIRS \".\"\n    REQUIRES driver esp_timer esp_adc esp_wifi esp_netif esp_event nvs_flash lwip)\n# the program is machine-made C: quiet, and built for speed\ntarget_compile_options(${COMPONENT_LIB} PRIVATE -w -O2)\n# big programs are one big function: keep its constants next to the code\nif(CONFIG_IDF_TARGET_ARCH_XTENSA)\n    target_compile_options(${COMPONENT_LIB} PRIVATE -mtext-section-literals)\nendif()\n")
         cx_write(dir + "/main/slop_program.c", cx_wifi_flag() + prog + embed("runtime/hal_esp32.c"))
         return
     }
