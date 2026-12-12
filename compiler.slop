@@ -1599,6 +1599,29 @@ fn e_shift_rcx(left: bool) {
     }
 }
 
+# rax = rax << n, or arithmetic >> n (0 <= n < 64)
+fn e_shift_imm(left: bool, n: int) {
+    if n == 0 {
+        return
+    }
+    if arm() {
+        if left {
+            # ubfm x0, x0, #(64 - n), #(63 - n)
+            a32(3544186880 + (64 - n) * 65536 + (63 - n) * 1024)
+        } else {
+            # sbfm x0, x0, #n, #63
+            a32(2470445056 + n * 65536 + 63 * 1024)
+        }
+        return
+    }
+    if left {
+        emit3(72, 193, 224)
+    } else {
+        emit3(72, 193, 248)
+    }
+    emit(n)
+}
+
 # sign-extend the low 32 bits of rax
 fn e_sext32_rax() {
     if arm() {
@@ -1788,6 +1811,21 @@ fn e_f_unary(op: int) {
 
 # rax = float rax converted to an int (rounds toward zero)
 fn e_f_to_int() {
+    if g_f_end == g_code_len and g_f_mov_at >= 0 and g_code_len - g_f_mov_at == fx_mov_len() {
+        # the value is still in a float register: convert it from there
+        let fr = g_f_reg
+        g_code_len = g_f_mov_at
+        g_f_end = -1
+        if arm() {
+            a32(2658664448 + fr * 32)
+            return
+        }
+        emit(242)
+        emit(72 + fr / 8)
+        emit2(15, 44)
+        emit(192 + fr % 8)
+        return
+    }
     e_f_load2()
     if arm() {
         a32(2658664448)
@@ -2313,6 +2351,19 @@ fn e_memzero() {
     emit2(243, 170)
 }
 
+# rcx 8-byte copies of rax at rdi
+fn e_memfill64() {
+    if arm() {
+        # cbz x1, end; loop: str x0, [x7], #8; subs x1, x1, #1; b.ne loop
+        a32(3019898881 + 4 * 32)
+        a32(4160783584)
+        a32(4043310113)
+        a32(1426063297)
+        return
+    }
+    emit3(243, 72, 171)
+}
+
 # rax = 1 if rcx bytes at rdi and rsi are equal
 fn e_memeq() {
     if arm() {
@@ -2773,6 +2824,11 @@ fn add_local(name: string, t: string) -> int {
             }
         }
         if t != "float" and g_wt_cut > 0 and wt_of(name) < g_wt_cut and name != "#acc" and not g_force_reg {
+            promote = false
+        }
+        # a float that missed the float registers leaves the whole-number
+        # ones to the busy whole numbers
+        if t == "float" and g_fwt_cut > 0 {
             promote = false
         }
         let k = 0
@@ -3270,6 +3326,88 @@ fn fq_int_conv(p: int) -> bool {
     return gi >= 0 and g_gl_type[gi] == "int"
 }
 
+# float(...) of whole-number math (names, numbers, int list items and
+# + - * / % & | ^ << >>, no calls): the end of it, else -1
+fn fq_int_expr(p: int) -> int {
+    if g_tk_kind[p] != 1 or g_tk_text[p] != "float" or not is_sym_at(p + 1, "(") {
+        return -1
+    }
+    if find_local("float") >= 0 or find_global("float") >= 0 or find_fn("float") >= 0 {
+        return -1
+    }
+    let depth = 0
+    let i = p + 2
+    let n = 0
+    while i < len(g_tk_kind) and n < 40 {
+        let k = g_tk_kind[i]
+        let t = g_tk_text[i]
+        if k == 5 {
+            if t == "(" or t == "[" {
+                depth += 1
+            } else if t == ")" or t == "]" {
+                if depth == 0 {
+                    if t == "]" or n == 0 {
+                        return -1
+                    }
+                    if not fq_after_ok(i + 1) {
+                        return -1
+                    }
+                    return i + 1
+                }
+                depth -= 1
+            } else if not (t == "+" or t == "-" or t == "*" or t == "/" or t == "%" or t == "&" or t == "|" or t == "^" or t == "<<" or t == ">>") {
+                return -1
+            }
+        } else if k == 1 {
+            let want = "int"
+            if is_sym_at(i + 1, "[") {
+                want = "array[int]"
+            } else if kind_at(i + 1) == 5 and (tk_at(i + 1) == "(" or tk_at(i + 1) == ".") {
+                return -1
+            }
+            let li = find_local(t)
+            if li >= 0 {
+                if g_lc_type[li] != want {
+                    return -1
+                }
+            } else {
+                let gi = find_global(t)
+                if gi < 0 or g_gl_type[gi] != want {
+                    return -1
+                }
+            }
+        } else if k != 3 {
+            return -1
+        }
+        i += 1
+        n += 1
+    }
+    return -1
+}
+
+# floor(...), ceil(...) or sqrt(...) of a float expression: 2 floor,
+# 3 ceil, 1 sqrt, else 0
+fn fq_round_fn(p: int) -> int {
+    if g_tk_kind[p] != 1 or not is_sym_at(p + 1, "(") {
+        return 0
+    }
+    let t = g_tk_text[p]
+    let r = 0
+    if t == "sqrt" {
+        r = 1
+    }
+    if t == "floor" {
+        r = 2
+    }
+    if t == "ceil" {
+        r = 3
+    }
+    if r == 0 or find_local(t) >= 0 or find_global(t) >= 0 or find_fn(t) >= 0 {
+        return 0
+    }
+    return r
+}
+
 fn fq_after_ok(p: int) -> bool {
     let ns = tk_at(p)
     if kind_at(p) == 5 and (ns == "(" or ns == "[" or ns == "." or ns == "%") {
@@ -3355,6 +3493,17 @@ fn fq_atom(p: int, d: int) -> int {
     }
     if fq_int_conv(p) {
         return p + 4
+    }
+    let ie = fq_int_expr(p)
+    if ie >= 0 {
+        return ie
+    }
+    if fq_round_fn(p) > 0 {
+        let q = fq_add(p + 2, d)
+        if q < 0 or not is_sym_at(q, ")") or not fq_after_ok(q + 1) {
+            return -1
+        }
+        return q + 1
     }
     if is_sym_at(p, "(") {
         let q = fq_add(p + 1, d)
@@ -3461,6 +3610,21 @@ fn fx_load_atom(d: int) {
             emit(192 + d * 8 + 1)
         }
         g_pos += 4
+        return
+    }
+    if fq_int_expr(g_pos) >= 0 {
+        # whole-number math in rax, then converted into the float register
+        g_pos += 2
+        need_int(gen_expr(), "float")
+        expect(")")
+        if arm() {
+            a32(2657222656 + d)
+        } else {
+            emit3(15, 87, 192 + d * 9)
+            emit4(242, 72, 15, 42)
+            emit(192 + d * 8)
+        }
+        g_fx_rv[d] = ""
         return
     }
     if kind() == 7 {
@@ -3640,6 +3804,25 @@ fn fx_un(d: int) {
         g_pos += 1
         fx_add(d)
         g_pos += 1
+        return
+    }
+    let rf = fq_round_fn(g_pos)
+    if rf > 0 {
+        g_pos += 2
+        fx_add(d)
+        g_pos += 1
+        g_fx_rv[d] = ""
+        if arm() {
+            let ops = [0, 509722624, 509952000, 509919232]
+            a32(ops[rf] + d * 32 + d)
+        } else if rf == 1 {
+            emit3(242, 15, 81)
+            emit(192 + d * 9)
+        } else {
+            emit4(102, 15, 58, 11)
+            emit(192 + d * 9)
+            emit(rf + 7)
+        }
         return
     }
     fx_load_atom(d)
@@ -4038,6 +4221,13 @@ fn gen_shift() -> string {
         let op = tk()
         need_int(t, op)
         g_pos += 1
+        if simple_operand(8) and g_simple_kind == 1 and g_simple_val >= 0 and g_simple_val < 64 {
+            # a fixed shift: no need for rcx
+            g_pos += 1
+            e_shift_imm(op == "<<", g_simple_val)
+            t = "int"
+            continue
+        }
         if simple_operand(8) {
             e_simple_to_rcx()
         } else {
@@ -5148,6 +5338,14 @@ fn gen_intrinsic(name: string, n: int) -> string {
         e_memzero()
         return "void"
     }
+    if name == "__memfill64" {
+        # __memfill64(dst, value, n): n 8-byte copies of value at dst
+        e_pop(1)
+        e_pop(0)
+        e_pop(7)
+        e_memfill64()
+        return "void"
+    }
     if name == "__memeq" {
         e_pop(1)
         e_pop(6)
@@ -5239,6 +5437,9 @@ fn intrinsic_arity(name: string) -> int {
     }
     if name == "__axpy" {
         return 4
+    }
+    if name == "__memfill64" {
+        return 3
     }
     if name == "__memcpy" or name == "__memeq" or name == "ram_copy" or name == "__f64s_to_f32s" or name == "__f32s_to_f64s" {
         return 3
@@ -7690,12 +7891,47 @@ fn store_local(off: int, t: string) {
             fx_copy(off - 200000, fr)
             return
         }
+        if t == "float" and not is_xreg_local(off) and not is_reg_local(off) and g_f_end == g_code_len and g_f_mov_at >= 0 and g_code_len - g_f_mov_at == fx_mov_len() {
+            # the value is in a float register: store it from there
+            let fr = g_f_reg
+            g_code_len = g_f_mov_at
+            g_f_end = -1
+            fx_store_mem(fr, off)
+            return
+        }
         loc_store(off, 0)
     } else {
         for i in 0..w {
             e_pop_mem(5, off + i * 8)
         }
     }
+}
+
+# [frame + disp] = float register d
+fn fx_store_mem(d: int, disp: int) {
+    if arm() {
+        if disp >= 0 and disp < 32768 and disp % 8 == 0 {
+            a32(4244635648 + disp / 8 * 1024 + 29 * 32 + d)
+            return
+        }
+        if disp >= -256 and disp < 256 {
+            let imm9 = disp
+            if imm9 < 0 {
+                imm9 += 512
+            }
+            a32(4227858432 + imm9 * 4096 + 29 * 32 + d)
+            return
+        }
+        fx_to_gpr(1, d)
+        e_store(5, disp, 1)
+        return
+    }
+    emit(242)
+    if d >= 8 {
+        emit(68)
+    }
+    emit2(15, 17)
+    e_modrm_mem(d, 5, disp)
 }
 
 fn store_global(gi: int, t: string) {
@@ -9173,18 +9409,21 @@ fn weigh_names(params: string) {
     let braces: array[int] = []
     let depth = 0
     let pending = false
+    let in_cond = false
     let i = g_body_from
     while i <= g_body_to {
         let k = g_tk_kind[i]
         let t = g_tk_text[i]
         if k == 2 and (t == "while" or t == "for") {
             pending = true
+            in_cond = t == "while"
         }
         if k == 5 and t == "{" {
             if pending {
                 push(braces, 1)
                 depth += 1
                 pending = false
+                in_cond = false
             } else {
                 push(braces, 0)
             }
@@ -9213,6 +9452,10 @@ fn weigh_names(params: string) {
             }
             let w = 1
             let d = depth
+            if in_cond {
+                # a while condition runs every time round
+                d += 1
+            }
             if d > 5 {
                 d = 5
             }

@@ -336,17 +336,19 @@ fn clear(c: Canvas, color: int) {
 fn __clear_part(c: Canvas, color: int, from: int, to: int) {
     let px = c.px
     let depth = c.depth
-    for i in from..to {
-        px[i] = color
-        depth[i] = 0.0
+    if from < 0 or to > len(px) or to > len(depth) or from >= to {
+        return
     }
+    # straight into memory: the colors, then depth 0.0 (all zero bits)
+    __memfill64(__load64(addr_of(px)) + from * 8, color, to - from)
+    __memzero(__load64(addr_of(depth)) + from * 8, (to - from) * 8)
 }
 
 # forget depth only (the colors stay)
 fn clear_depth(c: Canvas) {
     let depth = c.depth
-    for i in 0..len(depth) {
-        depth[i] = 0.0
+    if len(depth) > 0 {
+        __memzero(__load64(addr_of(depth)), len(depth) * 8)
     }
 }
 
@@ -356,9 +358,7 @@ fn gradient(c: Canvas, top: int, bottom: int) {
     let w = c.w
     for y in 0..c.h {
         let col = mix(top, bottom, float(y) / float(max_i(c.h - 1, 1)))
-        for x in 0..w {
-            px[y * w + x] = col
-        }
+        __memfill64(__load64(addr_of(px)) + y * w * 8, col, w)
     }
     clear_depth(c)
 }
@@ -1107,34 +1107,47 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
     let ldz = 0.0 - (vm[8] * l.dir.x + vm[9] * l.dir.y + vm[10] * l.dir.z)
     let tr = float((color >> 16) & 255) / 255.0
     let tg = float((color >> 8) & 255) / 255.0
-    let tb = float(color & 255) / 255.0
+    let tb0 = float(color & 255) / 255.0
     let lr = float((l.color >> 16) & 255) / 255.0
     let lg = float((l.color >> 8) & 255) / 255.0
     let lb = float(l.color & 255) / 255.0
     # every corner in camera space, with its lit color, then projected once:
-    # sv holds screen x, y, 1/w, then r, g, b, u, v and the distance (for
-    # fog), all over w. Triangles fully in front of the near plane use these
-    # straight away.
+    # cv holds x, y, z, r, g, b (6 a corner); sv holds screen x, y, 1/w,
+    # then r, g, b, u, v and the distance (for fog), all over w (9 a corner).
+    # Triangles fully in front of the near plane use sv straight away.
     let tri = m.tri
+    let ntri = len(tri) / 3
     let near = 0.0 - cam.near
     let fw = float(c.w)
     let fh = float(c.h)
-    let vx: array[float] = []
-    let vy: array[float] = []
-    let vz: array[float] = []
-    let cr: array[float] = []
-    let cg: array[float] = []
-    let cb: array[float] = []
+    # the work lists are kept from one drawing to the next (unless two
+    # threads draw at once: then the second one makes its own)
+    let mine = __rs_take()
+    let cv: array[float] = []
     let sv: array[float] = []
-    for i in 0..nv {
-        push(vx, 0.0)
-        push(vy, 0.0)
-        push(vz, 0.0)
-        push(cr, 0.0)
-        push(cg, 0.0)
-        push(cb, 0.0)
-        for z in 0..9 {
+    let tb: array[int] = []
+    if mine {
+        while len(__rs_cv) < nv * 6 {
+            push(__rs_cv, 0.0)
+        }
+        while len(__rs_sv) < nv * 9 {
+            push(__rs_sv, 0.0)
+        }
+        while len(__rs_tb) < ntri {
+            push(__rs_tb, 0)
+        }
+        cv = __rs_cv
+        sv = __rs_sv
+        tb = __rs_tb
+    } else {
+        for i in 0..nv * 6 {
+            push(cv, 0.0)
+        }
+        for i in 0..nv * 9 {
             push(sv, 0.0)
+        }
+        for i in 0..ntri {
+            push(tb, 0)
         }
     }
     let lit = 0.0
@@ -1145,17 +1158,47 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
     if not s.cull {
         twof = 1.0
     }
-    let pp = [ldx, ldy, ldz, tr, tg, tb, lr, lg, lb, near, fw, fh, lit, twof]
+    let pp = [ldx, ldy, ldz, tr, tg, tb0, lr, lg, lb, near, fw, fh, lit, twof]
     let blocks = (nv + 1023) / 1024
     if nv >= 4096 {
         parallel for bk in 0..blocks {
-            __vstage(bk * 1024, min_i(bk * 1024 + 1024, nv), a, nm, pr, pos, nrm, uvs, cols, vx, vy, vz, cr, cg, cb, sv, pp, l)
+            __vstage(bk * 1024, min_i(bk * 1024 + 1024, nv), a, nm, pr, pos, nrm, uvs, cols, cv, sv, pp, l)
         }
     } else {
-        __vstage(0, nv, a, nm, pr, pos, nrm, uvs, cols, vx, vy, vz, cr, cg, cb, sv, pp, l)
+        __vstage(0, nv, a, nm, pr, pos, nrm, uvs, cols, cv, sv, pp, l)
     }
-    # a triangle cut by the near plane has up to 4 corners: 9 numbers each
-    # (x, y, z, r, g, b, u, v, spare)
+    let flat_lit = s.mode == FLAT and s.lit
+    let cull = s.cull and s.mode != WIREFRAME
+    # each triangle: -1 not drawn, -2 cut by the near plane or flat (done
+    # below, one by one), else its first and last strip of 32 rows. Done in
+    # parts of 1024 triangles that also count their triangles in each strip.
+    let nb = (c.h + 31) / 32
+    let parts = (ntri + 1023) / 1024
+    let cc: array[int] = []
+    for z in 0..parts * nb {
+        push(cc, 0)
+    }
+    let cullf = 0.0
+    if cull {
+        cullf = 1.0
+    }
+    let flatf = 0.0
+    if flat_lit {
+        flatf = 1.0
+    }
+    let pf = [near, fh, cullf, flatf]
+    if parts >= 2 {
+        parallel for pt in 0..parts {
+            __tstage(pt * 1024, min_i(pt * 1024 + 1024, ntri), pt, tri, cv, sv, tb, cc, nb, pf)
+        }
+    } else {
+        for pt in 0..parts {
+            __tstage(pt * 1024, min_i(pt * 1024 + 1024, ntri), pt, tri, cv, sv, tb, cc, nb, pf)
+        }
+    }
+    # cut and flat triangles: up to 4 corners each after cutting, 9 numbers
+    # a corner (x, y, z, r, g, b, u, v, spare); the pieces go in ex, 27
+    # numbers a piece
     let poly: array[float] = []
     let clipped: array[float] = []
     let scr: array[float] = []
@@ -1164,55 +1207,32 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
         push(clipped, 0.0)
         push(scr, 0.0)
     }
-    let flat_lit = s.mode == FLAT and s.lit
-    let cull = s.cull and s.mode != WIREFRAME
-    # triangles to fill: 4 numbers each (0 = corners in sv, 1 = in ex; then
-    # the three corner offsets)
-    let items: array[int] = []
     let ex: array[float] = []
     let two = not s.cull
-    let k = 0
-    let nt = len(tri)
-    while k < nt {
-        let i0 = tri[k]
-        let i1 = tri[k + 1]
-        let i2 = tri[k + 2]
-        k += 3
-        let in0 = vz[i0] <= near
-        let in1 = vz[i1] <= near
-        let in2 = vz[i2] <= near
-        if not in0 and not in1 and not in2 {
+    for t in 0..ntri {
+        if tb[t] != -2 {
             continue
         }
-        if in0 and in1 and in2 and not flat_lit {
-            let a9 = i0 * 9
-            let b9 = i1 * 9
-            let c9 = i2 * 9
-            if cull {
-                # facing away: skip before any more work
-                let ax = sv[a9]
-                let ay = sv[a9 + 1]
-                if (sv[b9] - ax) * (sv[c9 + 1] - ay) - (sv[c9] - ax) * (sv[b9 + 1] - ay) >= 0.0 {
-                    continue
-                }
-            }
-            push(items, 0)
-            push(items, a9)
-            push(items, b9)
-            push(items, c9)
-            continue
-        }
+        let i0 = tri[t * 3]
+        let i1 = tri[t * 3 + 1]
+        let i2 = tri[t * 3 + 2]
+        let in0 = cv[i0 * 6 + 2] <= near
+        let in1 = cv[i1 * 6 + 2] <= near
+        let in2 = cv[i2 * 6 + 2] <= near
         let fr = 1.0
         let fg = 1.0
         let fb = 1.0
         if flat_lit {
             # one normal for the whole triangle
-            let ux = vx[i1] - vx[i0]
-            let uy = vy[i1] - vy[i0]
-            let uz = vz[i1] - vz[i0]
-            let wx = vx[i2] - vx[i0]
-            let wy = vy[i2] - vy[i0]
-            let wz = vz[i2] - vz[i0]
+            let o0 = i0 * 6
+            let o1 = i1 * 6
+            let o2 = i2 * 6
+            let ux = cv[o1] - cv[o0]
+            let uy = cv[o1 + 1] - cv[o0 + 1]
+            let uz = cv[o1 + 2] - cv[o0 + 2]
+            let wx = cv[o2] - cv[o0]
+            let wy = cv[o2 + 1] - cv[o0 + 1]
+            let wz = cv[o2 + 2] - cv[o0 + 2]
             let nx = uy * wz - uz * wy
             let ny = uz * wx - ux * wz
             let nz = ux * wy - uy * wx
@@ -1222,9 +1242,9 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
                 ny = ny / nl
                 nz = nz / nl
             }
-            let mx = (vx[i0] + vx[i1] + vx[i2]) / 3.0
-            let my = (vy[i0] + vy[i1] + vy[i2]) / 3.0
-            let mz = (vz[i0] + vz[i1] + vz[i2]) / 3.0
+            let mx = (cv[o0] + cv[o1] + cv[o2]) / 3.0
+            let my = (cv[o0 + 1] + cv[o1 + 1] + cv[o2 + 1]) / 3.0
+            let mz = (cv[o0 + 2] + cv[o1 + 2] + cv[o2 + 2]) / 3.0
             let li = __lit(mx, my, mz, nx, ny, nz, ldx, ldy, ldz, l, two)
             fr = __clamp01(lr * li)
             fg = __clamp01(lg * li)
@@ -1239,12 +1259,13 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
                 id = i2
             }
             let o = j * 9
-            poly[o] = vx[id]
-            poly[o + 1] = vy[id]
-            poly[o + 2] = vz[id]
-            poly[o + 3] = cr[id] * fr
-            poly[o + 4] = cg[id] * fg
-            poly[o + 5] = cb[id] * fb
+            let ci = id * 6
+            poly[o] = cv[ci]
+            poly[o + 1] = cv[ci + 1]
+            poly[o + 2] = cv[ci + 2]
+            poly[o + 3] = cv[ci + 3] * fr
+            poly[o + 4] = cv[ci + 4] * fg
+            poly[o + 5] = cv[ci + 5] * fb
             poly[o + 6] = uvs[id * 2]
             poly[o + 7] = uvs[id * 2 + 1]
             poly[o + 8] = 0.0
@@ -1277,7 +1298,6 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
             scr[o + 8] = sqrt(x * x + y * y + z * z) * iw
         }
         for j in 1..n - 1 {
-            let base = len(ex)
             for q2 in 0..9 {
                 push(ex, scr[q2])
             }
@@ -1287,52 +1307,36 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
             for q2 in 0..9 {
                 push(ex, scr[(j + 1) * 9 + q2])
             }
-            push(items, 1)
-            push(items, base)
-            push(items, base + 9)
-            push(items, base + 18)
         }
     }
-    let ni = len(items) / 4
+    let nex = len(ex) / 27
     if s.mode == WIREFRAME {
         let qw: array[float] = []
         for z in 0..21 {
             push(qw, 0.0)
         }
-        for it in 0..ni {
-            if items[it * 4] == 0 {
-                __raster(c, sv, items[it * 4 + 1], items[it * 4 + 2], items[it * 4 + 3], s, qw, 0, c.h - 1)
-            } else {
-                __raster(c, ex, items[it * 4 + 1], items[it * 4 + 2], items[it * 4 + 3], s, qw, 0, c.h - 1)
+        for t in 0..ntri {
+            if tb[t] >= 0 {
+                __raster(c, sv, tri[t * 3] * 9, tri[t * 3 + 1] * 9, tri[t * 3 + 2] * 9, s, qw, 0, c.h - 1)
             }
         }
+        for j in 0..nex {
+            __raster(c, ex, j * 27, j * 27 + 9, j * 27 + 18, s, qw, 0, c.h - 1)
+        }
+        __rs_give(mine)
         return
     }
-    # sort the triangles into strips of 32 rows; each strip is filled on its
-    # own (the same picture whether one core or many do it)
-    let nb = (c.h + 31) / 32
-    let counts: array[int] = []
-    for z in 0..nb + 1 {
-        push(counts, 0)
+    # the strips of the cut pieces
+    let dlo: array[int] = []
+    let dhi: array[int] = []
+    let dc: array[int] = []
+    for z in 0..nb {
+        push(dc, 0)
     }
-    let ylo: array[int] = []
-    let yhi: array[int] = []
-    for it in 0..ni {
-        let ia = items[it * 4 + 1] + 1
-        let ib = items[it * 4 + 2] + 1
-        let ic = items[it * 4 + 3] + 1
-        let ya = 0.0
-        let yb = 0.0
-        let yc = 0.0
-        if items[it * 4] == 0 {
-            ya = sv[ia]
-            yb = sv[ib]
-            yc = sv[ic]
-        } else {
-            ya = ex[ia]
-            yb = ex[ib]
-            yc = ex[ic]
-        }
+    for j in 0..nex {
+        let ya = ex[j * 27 + 1]
+        let yb = ex[j * 27 + 10]
+        let yc = ex[j * 27 + 19]
         let lo = ya
         let hi = ya
         if yb < lo {
@@ -1350,45 +1354,200 @@ fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color:
         let b0 = 0
         let b1 = -1
         if hi >= 0.0 and lo < fh {
-            b0 = max_i(int(floor(lo)), 0) / 32
+            if lo < 0.0 {
+                lo = 0.0
+            }
+            if hi > fh {
+                hi = fh
+            }
+            b0 = int(lo) / 32
             b1 = min_i(int(ceil(hi)), c.h - 1) / 32
         }
-        push(ylo, b0)
-        push(yhi, b1)
+        push(dlo, b0)
+        push(dhi, b1)
         for bb in b0..b1 + 1 {
-            counts[bb + 1] = counts[bb + 1] + 1
+            dc[bb] = dc[bb] + 1
         }
     }
-    for z in 0..nb {
-        counts[z + 1] = counts[z + 1] + counts[z]
+    # where each strip's list starts, and where each part writes in it:
+    # the whole triangles in order, then the cut pieces
+    let start: array[int] = []
+    let po: array[int] = []
+    for z in 0..parts * nb {
+        push(po, 0)
     }
-    let fill: array[int] = []
+    let total = 0
+    for bb in 0..nb {
+        push(start, total)
+        for pt in 0..parts {
+            po[pt * nb + bb] = total
+            total += cc[pt * nb + bb]
+        }
+        let k = dc[bb]
+        dc[bb] = total
+        total += k
+    }
+    push(start, total)
     let bins: array[int] = []
-    for z in 0..nb {
-        push(fill, counts[z])
-    }
-    for z in 0..counts[nb] {
-        push(bins, 0)
-    }
-    for it in 0..ni {
-        for bb in ylo[it]..yhi[it] + 1 {
-            bins[fill[bb]] = it
-            fill[bb] = fill[bb] + 1
+    if mine {
+        while len(__rs_bins) < total {
+            push(__rs_bins, 0)
+        }
+        bins = __rs_bins
+    } else {
+        for z in 0..total {
+            push(bins, 0)
         }
     }
-    if c.w * c.h < 16384 or nb < 2 or counts[nb] == 0 {
-        for band in 0..nb {
-            __fill_band(c, sv, ex, items, bins, counts[band], counts[band + 1], s, band)
+    if parts >= 2 {
+        parallel for pt in 0..parts {
+            __tscatter(pt * 1024, min_i(pt * 1024 + 1024, ntri), pt, tb, bins, po, nb)
         }
     } else {
-        parallel for band in 0..nb {
-            __fill_band(c, sv, ex, items, bins, counts[band], counts[band + 1], s, band)
+        for pt in 0..parts {
+            __tscatter(pt * 1024, min_i(pt * 1024 + 1024, ntri), pt, tb, bins, po, nb)
+        }
+    }
+    for j in 0..nex {
+        for bb in dlo[j]..dhi[j] + 1 {
+            bins[dc[bb]] = 0 - 1 - j
+            dc[bb] = dc[bb] + 1
+        }
+    }
+    # each strip is filled on its own (the same picture whether one core or
+    # many do it)
+    if c.w * c.h < 16384 or nb < 2 or total == 0 {
+        for band in 0..nb {
+            __fill_band(c, sv, ex, tri, bins, start[band], start[band + 1], s, band)
+        }
+    } else {
+        # strips are dealt out in turn, so the busy middle of the picture
+        # is shared by every core
+        let lanes = min_i(cpu_count(), nb)
+        parallel for lane in 0..lanes {
+            let band = lane
+            while band < nb {
+                __fill_band(c, sv, ex, tri, bins, start[band], start[band + 1], s, band)
+                band += lanes
+            }
+        }
+    }
+    __rs_give(mine)
+}
+
+# the work lists draw keeps between drawings, and who has them
+__rs_cv: array[float] = []
+__rs_sv: array[float] = []
+__rs_tb: array[int] = []
+__rs_bins: array[int] = []
+__rs_word = 0
+__rs_busy = false
+
+fn __rs_take() -> bool {
+    __spin_lock(addr_of(__rs_word))
+    let ok = not __rs_busy
+    __rs_busy = true
+    __spin_unlock(addr_of(__rs_word))
+    return ok
+}
+
+fn __rs_give(mine: bool) {
+    if mine {
+        __spin_lock(addr_of(__rs_word))
+        __rs_busy = false
+        __spin_unlock(addr_of(__rs_word))
+    }
+}
+
+# triangles t0..t1 (part pt): which strips each one touches (see draw)
+fn __tstage(t0: int, t1: int, pt: int, tri: array[int], cv: array[float], sv: array[float], tb: array[int], cc: array[int], nb: int, pf: array[float]) {
+    let near = pf[0]
+    let fh = pf[1]
+    let cull = pf[2] > 0.0
+    let flat = pf[3] > 0.0
+    let hmax = int(fh) - 1
+    let base = pt * nb
+    for t in t0..t1 {
+        let i0 = tri[t * 3]
+        let i1 = tri[t * 3 + 1]
+        let i2 = tri[t * 3 + 2]
+        let in0 = cv[i0 * 6 + 2] <= near
+        let in1 = cv[i1 * 6 + 2] <= near
+        let in2 = cv[i2 * 6 + 2] <= near
+        if not in0 and not in1 and not in2 {
+            tb[t] = -1
+            continue
+        }
+        if flat or not in0 or not in1 or not in2 {
+            tb[t] = -2
+            continue
+        }
+        let a9 = i0 * 9
+        let b9 = i1 * 9
+        let c9 = i2 * 9
+        let ax = sv[a9]
+        let ay = sv[a9 + 1]
+        let by = sv[b9 + 1]
+        let cy = sv[c9 + 1]
+        if cull {
+            # facing away: skip before any more work
+            if (sv[b9] - ax) * (cy - ay) - (sv[c9] - ax) * (by - ay) >= 0.0 {
+                tb[t] = -1
+                continue
+            }
+        }
+        let lo = ay
+        let hi = ay
+        if by < lo {
+            lo = by
+        }
+        if cy < lo {
+            lo = cy
+        }
+        if by > hi {
+            hi = by
+        }
+        if cy > hi {
+            hi = cy
+        }
+        if hi < 0.0 or lo >= fh {
+            tb[t] = -1
+            continue
+        }
+        if lo < 0.0 {
+            lo = 0.0
+        }
+        if hi > fh {
+            hi = fh
+        }
+        let b0 = int(lo) / 32
+        let b1 = min_i(int(ceil(hi)), hmax) / 32
+        tb[t] = b0 * 65536 + b1
+        for bb in b0..b1 + 1 {
+            cc[base + bb] = cc[base + bb] + 1
         }
     }
 }
 
-# fills strip `band` (32 rows) with the triangles bins[from..to]
-fn __fill_band(c: Canvas, sv: array[float], ex: array[float], items: array[int], bins: array[int], from: int, to: int, s: Style, band: int) {
+# puts triangles t0..t1 (part pt) in the lists of their strips
+fn __tscatter(t0: int, t1: int, pt: int, tb: array[int], bins: array[int], po: array[int], nb: int) {
+    let base = pt * nb
+    for t in t0..t1 {
+        let v = tb[t]
+        if v >= 0 {
+            let b0 = v / 65536
+            let b1 = v % 65536
+            for bb in b0..b1 + 1 {
+                bins[po[base + bb]] = t
+                po[base + bb] = po[base + bb] + 1
+            }
+        }
+    }
+}
+
+# fills strip `band` (32 rows) with the triangles bins[from..to]: a whole
+# triangle by its number, a cut piece j as -1 - j
+fn __fill_band(c: Canvas, sv: array[float], ex: array[float], tri: array[int], bins: array[int], from: int, to: int, s: Style, band: int) {
     let q: array[float] = []
     for z in 0..21 {
         push(q, 0.0)
@@ -1399,17 +1558,18 @@ fn __fill_band(c: Canvas, sv: array[float], ex: array[float], items: array[int],
         y1 = c.h - 1
     }
     for j in from..to {
-        let it = bins[j] * 4
-        if items[it] == 0 {
-            __raster(c, sv, items[it + 1], items[it + 2], items[it + 3], s, q, y0, y1)
+        let it = bins[j]
+        if it >= 0 {
+            __raster(c, sv, tri[it * 3] * 9, tri[it * 3 + 1] * 9, tri[it * 3 + 2] * 9, s, q, y0, y1)
         } else {
-            __raster(c, ex, items[it + 1], items[it + 2], items[it + 3], s, q, y0, y1)
+            let e = (0 - 1 - it) * 27
+            __raster(c, ex, e, e + 9, e + 18, s, q, y0, y1)
         }
     }
 }
 
 # corners from..to: camera space, light, projection (see draw)
-fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[float], pos: array[float], nrm: array[float], uvs: array[float], cols: array[int], vx: array[float], vy: array[float], vz: array[float], cr: array[float], cg: array[float], cb: array[float], sv: array[float], pp: array[float], l: Light) {
+fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[float], pos: array[float], nrm: array[float], uvs: array[float], cols: array[int], cv: array[float], sv: array[float], pp: array[float], l: Light) {
     let ldx = pp[0]
     let ldy = pp[1]
     let ldz = pp[2]
@@ -1426,17 +1586,55 @@ fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[flo
     let two = pp[13] > 0.0
     let amb = l.ambient
     let spec = l.specular > 0.0
+    let ks = l.specular
+    let shine = l.shininess
+    # the matrices as plain numbers (read once, not once a corner)
+    let a0 = a[0]
+    let a1 = a[1]
+    let a2 = a[2]
+    let a3 = a[3]
+    let a4 = a[4]
+    let a5 = a[5]
+    let a6 = a[6]
+    let a7 = a[7]
+    let a8 = a[8]
+    let a9 = a[9]
+    let a10 = a[10]
+    let a11 = a[11]
+    let m0 = nm[0]
+    let m1 = nm[1]
+    let m2 = nm[2]
+    let m4 = nm[4]
+    let m5 = nm[5]
+    let m6 = nm[6]
+    let m8 = nm[8]
+    let m9 = nm[9]
+    let m10 = nm[10]
+    let p0 = pr[0]
+    let p1 = pr[1]
+    let p2 = pr[2]
+    let p3 = pr[3]
+    let p4 = pr[4]
+    let p5 = pr[5]
+    let p6 = pr[6]
+    let p7 = pr[7]
+    let p12 = pr[12]
+    let p13 = pr[13]
+    let p14 = pr[14]
+    let p15 = pr[15]
     for i in from..to {
         let i3 = i * 3
         let px = pos[i3]
         let py = pos[i3 + 1]
         let pz = pos[i3 + 2]
-        let x = a[0] * px + a[1] * py + a[2] * pz + a[3]
-        let y = a[4] * px + a[5] * py + a[6] * pz + a[7]
-        let z = a[8] * px + a[9] * py + a[10] * pz + a[11]
-        vx[i] = x
-        vy[i] = y
-        vz[i] = z
+        let x = a0 * px + a1 * py + a2 * pz + a3
+        let y = a4 * px + a5 * py + a6 * pz + a7
+        let z = a8 * px + a9 * py + a10 * pz + a11
+        let o6 = i * 6
+        cv[o6] = x
+        cv[o6 + 1] = y
+        cv[o6 + 2] = z
+        let vl = sqrt(x * x + y * y + z * z)
         let k = cols[i]
         let r = float((k >> 16) & 255) * tr
         let g = float((k >> 8) & 255) * tg
@@ -1445,16 +1643,17 @@ fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[flo
             let n0 = nrm[i3]
             let n1 = nrm[i3 + 1]
             let n2 = nrm[i3 + 2]
-            let nx = nm[0] * n0 + nm[1] * n1 + nm[2] * n2
-            let ny = nm[4] * n0 + nm[5] * n1 + nm[6] * n2
-            let nz = nm[8] * n0 + nm[9] * n1 + nm[10] * n2
+            let nx = m0 * n0 + m1 * n1 + m2 * n2
+            let ny = m4 * n0 + m5 * n1 + m6 * n2
+            let nz = m8 * n0 + m9 * n1 + m10 * n2
             let nl = sqrt(nx * nx + ny * ny + nz * nz)
             if nl > 0.0 {
                 nx = nx / nl
                 ny = ny / nl
                 nz = nz / nl
             }
-            let d = nx * ldx + ny * ldy + nz * ldz
+            let nd = nx * ldx + ny * ldy + nz * ldz
+            let d = nd
             if d < 0.0 {
                 if two {
                     d = 0.0 - d
@@ -1464,8 +1663,18 @@ fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[flo
             }
             let li = amb + (1.0 - amb) * d
             let sp = 0.0
-            if spec {
-                sp = __spec(x, y, z, nx, ny, nz, ldx, ldy, ldz, l)
+            if spec and vl != 0.0 and nd > 0.0 {
+                # Blinn-Phong highlight (as __spec)
+                let hx = ldx - x / vl
+                let hy = ldy - y / vl
+                let hz = ldz - z / vl
+                let hl = sqrt(hx * hx + hy * hy + hz * hz)
+                if hl != 0.0 {
+                    let hd = (nx * hx + ny * hy + nz * hz) / hl
+                    if hd > 0.0 {
+                        sp = ks * pow(hd, shine)
+                    }
+                }
             }
             r = r * lr * li + sp * lr
             g = g * lg * li + sp * lg
@@ -1480,12 +1689,12 @@ fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[flo
         if b > 1.0 {
             b = 1.0
         }
-        cr[i] = r
-        cg[i] = g
-        cb[i] = b
-        let cx = pr[0] * x + pr[1] * y + pr[2] * z + pr[3]
-        let cy = pr[4] * x + pr[5] * y + pr[6] * z + pr[7]
-        let cw = pr[12] * x + pr[13] * y + pr[14] * z + pr[15]
+        cv[o6 + 3] = r
+        cv[o6 + 4] = g
+        cv[o6 + 5] = b
+        let cx = p0 * x + p1 * y + p2 * z + p3
+        let cy = p4 * x + p5 * y + p6 * z + p7
+        let cw = p12 * x + p13 * y + p14 * z + p15
         let iw = 0.0
         if z <= near {
             iw = 1.0 / cw
@@ -1499,7 +1708,7 @@ fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[flo
         sv[o + 5] = b * iw
         sv[o + 6] = uvs[i * 2] * iw
         sv[o + 7] = uvs[i * 2 + 1] * iw
-        sv[o + 8] = sqrt(x * x + y * y + z * z) * iw
+        sv[o + 8] = vl * iw
     }
 }
 
@@ -1606,8 +1815,15 @@ fn __raster(c: Canvas, v: array[float], a: int, b: int, d: int, s: Style, q: arr
     if x2 > hi {
         hi = x2
     }
-    let bx0 = int(floor(lo))
-    let bx1 = int(ceil(hi))
+    # only pixels whose centre can be inside (kept in range before int)
+    if lo < -1.0 {
+        lo = -1.0
+    }
+    if hi > float(w) + 1.0 {
+        hi = float(w) + 1.0
+    }
+    let bx0 = int(ceil(lo - 0.5))
+    let bx1 = int(floor(hi - 0.5))
     lo = y0
     hi = y0
     if y1 < lo {
@@ -1622,8 +1838,14 @@ fn __raster(c: Canvas, v: array[float], a: int, b: int, d: int, s: Style, q: arr
     if y2 > hi {
         hi = y2
     }
-    let by0 = int(floor(lo))
-    let by1 = int(ceil(hi))
+    if lo < float(ylo) - 1.0 {
+        lo = float(ylo) - 1.0
+    }
+    if hi > float(yhi) + 2.0 {
+        hi = float(yhi) + 2.0
+    }
+    let by0 = int(ceil(lo - 0.5))
+    let by1 = int(floor(hi - 0.5))
     if bx0 < 0 {
         bx0 = 0
     }
@@ -1698,35 +1920,124 @@ fn __raster(c: Canvas, v: array[float], a: int, b: int, d: int, s: Style, q: arr
     let bdy = e0dy * wa + e1dy * wb + e2dy * wc
     let px = c.px
     let depth = c.depth
+    # each row's first and last pixel come straight from the three edges
+    let span = bx1 - bx0
+    let r0 = 0.0
+    let r1 = 0.0
+    let r2 = 0.0
+    if e0dx != 0.0 {
+        r0 = 1.0 / e0dx
+    }
+    if e1dx != 0.0 {
+        r1 = 1.0 / e1dx
+    }
+    if e2dx != 0.0 {
+        r2 = 1.0 / e2dx
+    }
     for y in by0..by1 + 1 {
-        let e0 = e0r
-        let e1 = e1r
-        let e2 = e2r
-        let iw = iwr
-        let rw = rr
-        let gw = gr
-        let bw = br
-        let row = y * w
-        let inside = false
-        for x in bx0..bx1 + 1 {
-            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
-                inside = true
-                let i = row + x
+        let tlo = 0
+        let thi = span
+        if e0dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e0r) * r0
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
+                }
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
+            }
+        } else if e0dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e0r) * r0
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e0r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        if e1dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e1r) * r1
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
+                }
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
+            }
+        } else if e1dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e1r) * r1
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e1r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        if e2dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e2r) * r2
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
+                }
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
+            }
+        } else if e2dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e2r) * r2
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e2r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        if tlo <= thi {
+            let ft = float(tlo)
+            let iw = iwr + iwdx * ft
+            let rw = rr + rdx * ft
+            let gw = gr + gdx * ft
+            let bw = br + bdx * ft
+            let i = y * w + bx0 + tlo
+            let iend = i + thi - tlo
+            while i <= iend {
                 if iw > depth[i] {
                     depth[i] = iw
                     let ww = 1.0 / iw
                     px[i] = (int(rw * ww + 0.5) << 16) | (int(gw * ww + 0.5) << 8) | int(bw * ww + 0.5)
                 }
-            } else if inside {
-                break
+                iw = iw + iwdx
+                rw = rw + rdx
+                gw = gw + gdx
+                bw = bw + bdx
+                i += 1
             }
-            e0 = e0 + e0dx
-            e1 = e1 + e1dx
-            e2 = e2 + e2dx
-            iw = iw + iwdx
-            rw = rw + rdx
-            gw = gw + gdx
-            bw = bw + bdx
         }
         e0r = e0r + e0dy
         e1r = e1r + e1dy
@@ -1766,73 +2077,167 @@ fn __fill_full(c: Canvas, bx0: int, by0: int, bx1: int, by1: int, e0r: float, e1
     let ur = q[12]
     let vr = q[15]
     let fr = q[18]
+    let dw = q[1]
+    let dr = q[4]
+    let dg = q[7]
+    let db = q[10]
+    let du = q[13]
+    let dv = q[16]
+    let df = q[19]
+    # each row's first and last pixel come straight from the three edges
+    let span = bx1 - bx0
+    let r0 = 0.0
+    let r1 = 0.0
+    let r2 = 0.0
+    if e0dx != 0.0 {
+        r0 = 1.0 / e0dx
+    }
+    if e1dx != 0.0 {
+        r1 = 1.0 / e1dx
+    }
+    if e2dx != 0.0 {
+        r2 = 1.0 / e2dx
+    }
     for y in by0..by1 + 1 {
-        let e0 = e0r
-        let e1 = e1r
-        let e2 = e2r
-        let iw = iwr
-        let rw = rr
-        let gw = gr
-        let bw = br
-        let uw = ur
-        let vw = vr
-        let fw = fr
-        let row = y * w
-        let inside = false
-        for x in bx0..bx1 + 1 {
-            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
-                inside = true
-                let i = row + x
-                if iw > depth[i] {
-                    depth[i] = iw
-                    let ww = 1.0 / iw
-                    let r = rw * ww
-                    let g = gw * ww
-                    let bl = bw * ww
-                    if has_tex {
-                        # the texture repeats: keep the part after the point
-                        let fu = uw * ww
-                        let fv = vw * ww
-                        let tx = int((fu - floor(fu)) * ftw)
-                        let ty = int((fv - floor(fv)) * fth)
-                        if tx >= tw {
-                            tx = tw - 1
-                        }
-                        if ty >= th {
-                            ty = th - 1
-                        }
-                        let k = tex[ty * tw + tx]
-                        r = r * float((k >> 16) & 255) / 255.0
-                        g = g * float((k >> 8) & 255) / 255.0
-                        bl = bl * float(k & 255) / 255.0
-                    }
-                    if fog {
-                        let f = (fw * ww - fog_near) * fog_k
-                        if f < 0.0 {
-                            f = 0.0
-                        }
-                        if f > 1.0 {
-                            f = 1.0
-                        }
-                        r = r + (fog_r - r) * f
-                        g = g + (fog_g - g) * f
-                        bl = bl + (fog_b - bl) * f
-                    }
-                    px[i] = (int(r + 0.5) << 16) | (int(g + 0.5) << 8) | int(bl + 0.5)
+        let tlo = 0
+        let thi = span
+        if e0dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e0r) * r0
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
                 }
-            } else if inside {
-                break
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
             }
-            e0 = e0 + e0dx
-            e1 = e1 + e1dx
-            e2 = e2 + e2dx
-            iw = iw + q[1]
-            rw = rw + q[4]
-            gw = gw + q[7]
-            bw = bw + q[10]
-            uw = uw + q[13]
-            vw = vw + q[16]
-            fw = fw + q[19]
+        } else if e0dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e0r) * r0
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e0r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        if e1dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e1r) * r1
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
+                }
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
+            }
+        } else if e1dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e1r) * r1
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e1r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        if e2dx > 0.0 {
+            let q = (0.0 - 0.000000001 - e2r) * r2
+            if q > 0.0 {
+                if q > 100000.0 {
+                    q = 100000.0
+                }
+                let k = int(q)
+                if float(k) < q {
+                    k += 1
+                }
+                if k > tlo {
+                    tlo = k
+                }
+            }
+        } else if e2dx < 0.0 {
+            let q = (0.0 - 0.000000001 - e2r) * r2
+            if q < 0.0 {
+                thi = -1
+            } else if q < 100000.0 {
+                let k = int(q)
+                if k < thi {
+                    thi = k
+                }
+            }
+        } else if e2r < 0.0 - 0.000000001 {
+            thi = -1
+        }
+        let ft = float(tlo)
+        let iw = iwr + dw * ft
+        let rw = rr + dr * ft
+        let gw = gr + dg * ft
+        let bw = br + db * ft
+        let uw = ur + du * ft
+        let vw = vr + dv * ft
+        let fw = fr + df * ft
+        let i = y * w + bx0 + tlo
+        let iend = i + thi - tlo
+        while i <= iend {
+            if iw > depth[i] {
+                depth[i] = iw
+                let ww = 1.0 / iw
+                let r = rw * ww
+                let g = gw * ww
+                let bl = bw * ww
+                if has_tex {
+                    # the texture repeats: keep the part after the point
+                    let fu = uw * ww
+                    let fv = vw * ww
+                    let tx = int((fu - floor(fu)) * ftw)
+                    let ty = int((fv - floor(fv)) * fth)
+                    if tx >= tw {
+                        tx = tw - 1
+                    }
+                    if ty >= th {
+                        ty = th - 1
+                    }
+                    let k = tex[ty * tw + tx]
+                    r = r * float((k >> 16) & 255) / 255.0
+                    g = g * float((k >> 8) & 255) / 255.0
+                    bl = bl * float(k & 255) / 255.0
+                }
+                if fog {
+                    let f = (fw * ww - fog_near) * fog_k
+                    if f < 0.0 {
+                        f = 0.0
+                    }
+                    if f > 1.0 {
+                        f = 1.0
+                    }
+                    r = r + (fog_r - r) * f
+                    g = g + (fog_g - g) * f
+                    bl = bl + (fog_b - bl) * f
+                }
+                px[i] = (int(r + 0.5) << 16) | (int(g + 0.5) << 8) | int(bl + 0.5)
+            }
+            iw = iw + dw
+            rw = rw + dr
+            gw = gw + dg
+            bw = bw + db
+            uw = uw + du
+            vw = vw + dv
+            fw = fw + df
+            i += 1
         }
         e0r = e0r + e0dy
         e1r = e1r + e1dy
