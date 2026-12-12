@@ -3076,6 +3076,14 @@ fn __gw_sym(lib: int, name: string) -> int {
 
 fn __gw_open(title: string, w: int, h: int) -> bool {
     __gw_user = __dl_load("user32.dll")
+    if __gw_user != 0 {
+        # make this a window thread now; done later by itself, inside the
+        # first window call, it can fail
+        f0 = __dl_sym(__gw_user, "IsGUIThread")
+        if f0 != 0 {
+            __ccall_ptr(f0, 1)
+        }
+    }
     __gw_gdi = __dl_load("gdi32.dll")
     __gw_kernel = __dl_load("kernel32.dll")
     if __gw_user == 0 or __gw_gdi == 0 or __gw_kernel == 0 {
