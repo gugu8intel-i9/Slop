@@ -480,7 +480,7 @@ save_bmp(c, "ring.bmp")
 ```
 
 It has light with highlights, textures, fog, wireframes, `.obj` files and
-ray-tracing helpers. 40,000 lit triangles at 1280 x 720 take about 5 ms.
+ray-tracing helpers. 40,000 lit triangles at 1280 x 720 take about 2 ms.
 See [RENDER.md](RENDER.md) and `examples/render3d.slop`,
 `examples/raytrace.slop` and `examples/spin.slop`.
 
