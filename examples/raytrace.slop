@@ -1,0 +1,186 @@
+# A ray tracer: shiny balls on a checkered floor, with shadows and
+# reflections. Every row of the picture is worked out on its own, so
+# `parallel for` spreads them over all the CPU cores.
+#   slop run examples/raytrace.slop      -> raytrace.bmp
+use "render"
+use "time"
+
+W = 640
+H = 360
+
+# the balls: x, y, z, radius, then r, g, b (0..1) and how mirror-like (0..1)
+balls = [0.0, 1.0, 0.0, 1.0, 0.9, 0.2, 0.2, 0.35, -2.2, 0.7, 0.8, 0.7, 0.2, 0.8, 0.3, 0.2, 2.1, 0.8, -0.6, 0.8, 0.2, 0.4, 0.95, 0.5, 0.9, 0.45, 2.0, 0.45, 0.95, 0.85, 0.2, 0.1, -0.8, 0.35, 2.2, 0.35, 0.9, 0.9, 0.9, 0.9]
+
+fn trace(ox: float, oy: float, oz: float, dx: float, dy: float, dz: float, balls: array[float]) -> int {
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let weight = 1.0
+    let lx = -0.5
+    let ly = 0.8
+    let lz = 0.3
+    let ll = sqrt(lx * lx + ly * ly + lz * lz)
+    lx = lx / ll
+    ly = ly / ll
+    lz = lz / ll
+    let nb = len(balls) / 8
+    for bounce in 0..4 {
+        # nearest hit: a ball or the floor (y = 0)
+        let best = 1000000.0
+        let hit = -1
+        for k in 0..nb {
+            let o = k * 8
+            let cx = ox - balls[o]
+            let cy = oy - balls[o + 1]
+            let cz = oz - balls[o + 2]
+            let bb = cx * dx + cy * dy + cz * dz
+            let cc = cx * cx + cy * cy + cz * cz - balls[o + 3] * balls[o + 3]
+            let disc = bb * bb - cc
+            if disc > 0.0 {
+                let t = 0.0 - bb - sqrt(disc)
+                if t > 0.001 and t < best {
+                    best = t
+                    hit = k
+                }
+            }
+        }
+        let floor_hit = false
+        if dy < 0.0 {
+            let t = 0.0 - oy / dy
+            if t > 0.001 and t < best {
+                best = t
+                hit = -1
+                floor_hit = true
+            }
+        }
+        if hit < 0 and not floor_hit {
+            # the sky
+            let s = 0.5 + 0.5 * dy
+            r = r + weight * (0.55 + 0.35 * s)
+            g = g + weight * (0.65 + 0.3 * s)
+            b = b + weight * (0.85 + 0.15 * s)
+            break
+        }
+        let px = ox + dx * best
+        let py = oy + dy * best
+        let pz = oz + dz * best
+        let nx = 0.0
+        let ny = 1.0
+        let nz = 0.0
+        let cr = 0.0
+        let cg = 0.0
+        let cb = 0.0
+        let mirror = 0.0
+        if floor_hit {
+            let check = (int(floor(px)) + int(floor(pz))) % 2
+            if check == 0 {
+                cr = 0.85
+                cg = 0.85
+                cb = 0.85
+            } else {
+                cr = 0.15
+                cg = 0.15
+                cb = 0.18
+            }
+            mirror = 0.15
+        } else {
+            let o = hit * 8
+            nx = (px - balls[o]) / balls[o + 3]
+            ny = (py - balls[o + 1]) / balls[o + 3]
+            nz = (pz - balls[o + 2]) / balls[o + 3]
+            cr = balls[o + 4]
+            cg = balls[o + 5]
+            cb = balls[o + 6]
+            mirror = balls[o + 7]
+        }
+        # shadow: is any ball between this point and the light?
+        let lit = nx * lx + ny * ly + nz * lz
+        if lit < 0.0 {
+            lit = 0.0
+        }
+        if lit > 0.0 {
+            for k in 0..nb {
+                let o = k * 8
+                let cx = px - balls[o]
+                let cy = py - balls[o + 1]
+                let cz = pz - balls[o + 2]
+                let bb = cx * lx + cy * ly + cz * lz
+                let cc = cx * cx + cy * cy + cz * cz - balls[o + 3] * balls[o + 3]
+                if bb < 0.0 and bb * bb - cc > 0.0 {
+                    lit = 0.0
+                }
+            }
+        }
+        # a highlight where the light bounces straight to the eye
+        let dn = dx * nx + dy * ny + dz * nz
+        let rx = dx - 2.0 * dn * nx
+        let ry = dy - 2.0 * dn * ny
+        let rz = dz - 2.0 * dn * nz
+        let hl = rx * lx + ry * ly + rz * lz
+        let spec = 0.0
+        if hl > 0.0 and lit > 0.0 {
+            spec = pow(hl, 40.0) * 0.8
+        }
+        let shade = 0.15 + 0.85 * lit
+        let keep = weight * (1.0 - mirror)
+        r = r + keep * (cr * shade + spec)
+        g = g + keep * (cg * shade + spec)
+        b = b + keep * (cb * shade + spec)
+        weight = weight * mirror
+        if weight < 0.01 {
+            break
+        }
+        ox = px
+        oy = py
+        oz = pz
+        dx = rx
+        dy = ry
+        dz = rz
+    }
+    return rgbf(clamp01(r), clamp01(g), clamp01(b))
+}
+
+fn clamp01(x: float) -> float {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+fn render(c: Canvas, cam: Camera, samples: int) {
+    let w = c.w
+    let h = c.h
+    let px = c.px
+    parallel for y in 0..h {
+        for x in 0..w {
+            # several rays per pixel smooth the edges
+            let sr = 0
+            let sg = 0
+            let sb = 0
+            for sy in 0..samples {
+                for sx in 0..samples {
+                    let fx = float(x) + (float(sx) + 0.5) / float(samples) - 0.5
+                    let fy = float(y) + (float(sy) + 0.5) / float(samples) - 0.5
+                    let d = camera_ray(cam, fx, fy, w, h)
+                    let col = trace(cam.eye.x, cam.eye.y, cam.eye.z, d.x, d.y, d.z, balls)
+                    sr += (col >> 16) & 255
+                    sg += (col >> 8) & 255
+                    sb += col & 255
+                }
+            }
+            let n = samples * samples
+            px[y * w + x] = rgb(sr / n, sg / n, sb / n)
+        }
+    }
+}
+
+c = canvas(W, H)
+cam = camera(v3(0.0, 2.2, 7.5), v3(0.0, 0.7, 0.0), 45.0)
+start = now_ms()
+render(c, cam, 2)
+took = now_ms() - start
+save_bmp(c, "raytrace.bmp")
+print("traced " + str(W) + "x" + str(H) + " with 4 rays a pixel in " + str(took) + " ms on " + str(cpu_count()) + " cores -> raytrace.bmp")

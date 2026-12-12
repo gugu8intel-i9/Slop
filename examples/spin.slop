@@ -1,0 +1,21 @@
+# A spinning ring drawn in the terminal with true colors (two pixels a
+# character). Needs a terminal that shows 24-bit color.
+#   slop run examples/spin.slop
+use "render"
+use "time"
+
+c = canvas(96, 64)
+cam = camera(v3(0.0, 1.2, 4.0), v3(0.0, 0.0, 0.0), 50.0)
+sun = shiny(light(v3(-0.4, -1.0, -0.5)), 0.5, 24.0)
+ring = mesh_torus(1.1, 0.4, 48, 24)
+start = now_ms()
+frames = 90
+for f in 0..frames {
+    a = float(f) * 0.07
+    clear(c, rgb(12, 12, 24))
+    draw(c, ring, mat_mul(rotate_y(a), rotate_x(a * 0.6 + 0.8)), cam, sun, style(), hsv(float(f) * 4.0, 0.7, 1.0))
+    # move the cursor home and draw over the last frame
+    print("\e[H" + ansi(c))
+    sleep(30)
+}
+print(str(frames) + " frames, " + str((now_ms() - start) / frames) + " ms a frame (with the 30 ms wait)")

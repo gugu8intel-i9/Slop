@@ -210,6 +210,7 @@ Run `bin/slop run examples/benchmark.slop` to time a few more workloads on your 
 | `tests/` | the test suite (`bin/slop run tests/run.slop`) |
 | [LEARN_SLOP_IN_10_MINUTES.md](LEARN_SLOP_IN_10_MINUTES.md) | a short tutorial |
 | [SLOP_CHEATSHEET.md](SLOP_CHEATSHEET.md) | one-page reference |
+| [RENDER.md](RENDER.md) | 3D and software rendering with `use "render"` |
 | [LOW_LEVEL.md](LOW_LEVEL.md) | raw memory and CPU access, and the `cpu`, `ram` and `gpu` modules ([CPU](LOW_LEVEL_CPU.md), [RAM](LOW_LEVEL_RAM.md), [GPU](LOW_LEVEL_GPU.md)) |
 
 After changing `compiler.slop` or `runtime/`, rebuild the compilers (from any system) and run the tests:
@@ -422,6 +423,7 @@ Modules that come with Slop, built into `slop` itself (nothing to download). Put
 | `lists` | `sum_ints`, `sort_ints`, `sort_floats`, `sort_strings`, `reverse_ints`, `unique_ints`, `index_of_int`, `range_list`, ... |
 | `strings` | `pad_left`, `center`, `title_case`, `capitalize`, `words`, `lines`, `count`, `is_digit`, `trim_left`, `strip_suffix`, ... |
 | `random` | `random_int`, `random_float`, `coin_flip`, `pick_string`, `shuffle_ints`, `seed` |
+| `render` | 3D and 2D drawing on the CPU: `canvas`, `draw`, `mesh_torus`, `load_obj`, `camera`, `textured`, `save_bmp`, ray hits (see RENDER.md) |
 | `time` | `sleep(ms)`, `now_ms`, `elapsed_ms`, `format_duration` |
 | `files` | `read_lines`, `write_lines`, `append_file`, `join_path`, `file_name`, `extension`, `exists` |
 | `csv` | `read_csv`, `parse_csv`, `write_csv`, `to_csv_line` |
@@ -462,6 +464,25 @@ slop run app.slop
 - Packages a package uses are added for it.
 - To share a package, put it on GitHub. To list it in `slop search`, add a line to [packages/index.txt](packages/index.txt).
 - Downloads use `curl` and `tar`, which come with Linux, macOS and Windows 10 and later.
+
+## 3D and software rendering
+
+`use "render"` draws 3D scenes and 2D shapes with the CPU alone, on all
+cores, and saves `.bmp`/`.ppm` files or prints to the terminal:
+
+```slop
+use "render"
+
+c = canvas(640, 360)
+cam = camera(v3(0.0, 2.0, 6.0), v3(0.0, 0.0, 0.0), 50.0)
+draw_mesh(c, mesh_torus(1.2, 0.4, 48, 24), rotate_x(0.8), cam, rgb(60, 200, 90))
+save_bmp(c, "ring.bmp")
+```
+
+It has light with highlights, textures, fog, wireframes, `.obj` files and
+ray-tracing helpers. 40,000 lit triangles at 1280 x 720 take about 5 ms.
+See [RENDER.md](RENDER.md) and `examples/render3d.slop`,
+`examples/raytrace.slop` and `examples/spin.slop`.
 
 ## Using every CPU core
 
