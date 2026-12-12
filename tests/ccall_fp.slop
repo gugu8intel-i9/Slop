@@ -1,0 +1,15 @@
+# calls into system libraries with float arguments and results (__ccall_fp)
+lib = 0
+if os_name() == "linux" {
+    lib = __dl_load("libm.so.6")
+} else if os_name() == "macos" {
+    lib = __dl_load("/usr/lib/libSystem.B.dylib")
+} else {
+    lib = __dl_load("msvcrt.dll")
+}
+p = __dl_sym(lib, "pow")
+__ccall_fp(p, 3, float_bits(2.0), float_bits(10.0))
+print(float_from_bits(__load64(__scratch())))
+q = __dl_sym(lib, "ldexp")
+__ccall_fp(q, 1, float_bits(2.5), 3)
+print(float_from_bits(__load64(__scratch())))

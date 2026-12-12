@@ -1,0 +1,152 @@
+# the window library with no window: draw, click, type, check the results
+use "gui"
+
+gui_test(420, 560)
+clicks = 0
+on = false
+vol = 0.25
+name = ""
+fruit = 0
+color = 0
+tab = 0
+where: array[int] = []
+
+fn page() {
+    where = []
+    tab = ui_tabs(["Home", "Settings"], tab)
+    push(where, ui_y())
+    if ui_button("Add one") {
+        clicks += 1
+    }
+    push(where, ui_y())
+    on = ui_checkbox("Sound", on)
+    push(where, ui_y())
+    vol = ui_slider("Volume", vol, 0.0, 1.0)
+    push(where, ui_y())
+    name = ui_input_hint("name", name, "Your name")
+    push(where, ui_y())
+    fruit = ui_list("fruit", ["apple", "banana", "cherry", "date", "elder"], fruit, 3)
+    push(where, ui_y())
+    color = ui_dropdown("color", ["Red", "Green", "Blue"], color)
+}
+
+fn frame() {
+    gui_frame()
+    page()
+}
+
+fn checksum() -> int {
+    p = gui_picture()
+    h = 0
+    for v in p.px {
+        h = (h * 31 + v) % 1000000007
+    }
+    return h
+}
+
+frame()
+print("size " + str(gui_width()) + "x" + str(gui_height()))
+print("text width " + str(text_size("Hello", 20)) + " " + str(mono_size("Hello", 20)))
+print("fit: " + text_fit("A long line of words", 15, 80))
+print("wrap: " + join(text_wrap("one two three four five six", 15, 90), "|"))
+
+# click the button twice
+gui_feed_click(40, where[0] + 10)
+frame()
+frame()
+gui_feed_click(40, where[0] + 10)
+frame()
+frame()
+print("clicks " + str(clicks))
+
+# tick the box
+gui_feed_click(24, where[1] + 10)
+frame()
+frame()
+print("sound " + str(on == true))
+
+# drag the slider to the far right
+gui_feed_mouse(100, where[2] + 34, true)
+frame()
+gui_feed_mouse(500, where[2] + 34, true)
+frame()
+gui_feed_mouse(500, where[2] + 34, false)
+frame()
+print("volume " + str(vol))
+
+# type in the box
+gui_feed_click(100, where[3] + 12)
+frame()
+frame()
+gui_feed_text("Bob")
+frame()
+gui_feed_key("left")
+gui_feed_key("backspace")
+gui_feed_text("é")
+frame()
+gui_feed_key("end")
+gui_feed_text("!")
+frame()
+print("name " + name)
+gui_feed_key("ctrl+a")
+gui_feed_key("ctrl+c")
+gui_feed_key("delete")
+frame()
+gui_feed_key("ctrl+v")
+gui_feed_key("ctrl+v")
+frame()
+print("name " + name)
+
+# pick in the list with the mouse, then the keys
+gui_feed_click(60, where[4] + 50)
+frame()
+frame()
+print("fruit " + str(fruit))
+gui_feed_key("down")
+gui_feed_key("down")
+gui_feed_key("down")
+frame()
+print("fruit " + str(fruit))
+
+# open the menu and pick Blue
+gui_feed_click(60, where[5] + 12)
+frame()
+frame()
+gui_feed_key("down")
+gui_feed_key("down")
+gui_feed_key("enter")
+frame()
+frame()
+print("color " + str(color))
+
+# tab moves the keyboard between parts; space presses
+gui_feed_key("tab")
+frame()
+print("focus " + ui_focused())
+gui_feed_key("tab")
+gui_feed_key("tab")
+frame()
+print("focus " + ui_focused())
+gui_feed_key("space")
+frame()
+print("clicks " + str(clicks))
+
+# shapes
+c = canvas(20, 20)
+clear(c, 0)
+fill_round(c, 2, 2, 16, 16, 6, 16777215)
+fill_disc(c, 10.0, 10.0, 3.0, 255)
+print("round " + str(c.px[0]) + " " + str(c.px[10 * 20 + 10]) + " " + str(c.px[2 * 20 + 2] < 16777215))
+smooth_line(c, 0.0, 19.0, 19.0, 19.0, 2.0, 16711680)
+print("line " + str(c.px[19 * 20 + 10]))
+w = draw_text(c, 0, 0, "Hi", 12, 65280)
+print("drew " + str(w) + " " + str(draw_mono(c, 0, 0, "Hi", 12, 65280)))
+gui_draw(c, 0, 0)
+p = gui_picture()
+print("put " + str(p.px[10 * 420 + 10]))
+
+# light theme draws different colors
+ui_theme("light")
+frame()
+print("light " + str(gui_picture().px[0]))
+print("done")

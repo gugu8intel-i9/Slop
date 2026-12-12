@@ -1210,3 +1210,61 @@ fn __socket_ready(fd: int, ms: int) -> bool {
     __store8(p + 4, 1)
     return __ccall32("poll", p, 1, ms) != 0
 }
+
+# ---------- the terminal (for use "tui") ----------
+__term_saved = 0
+
+# keys one at a time, no echo, no line editing (on); or back as it was (off)
+fn __term_raw(on: bool) -> bool {
+    if __term_saved == 0 {
+        p = __alloc_bytes_in(2, 128)
+        if __ccall32("tcgetattr", 0, p) != 0 {
+            return false
+        }
+        __term_saved = p
+    }
+    if not on {
+        return __ccall32("tcsetattr", 0, 0, __term_saved) == 0
+    }
+    t = __alloc_bytes(128)
+    __memcpy(t, __term_saved, 128)
+    # input: no BRKINT INPCK ISTRIP ICRNL IXON
+    i = __load64(t)
+    __store64(t, i - (i & 818))
+    # local: no ISIG ICANON ECHO IEXTEN
+    l = __load64(t + 24)
+    __store64(t + 24, l - (l & 1416))
+    # 8-bit characters
+    __store64(t + 16, __load64(t + 16) | 768)
+    # read returns what is there (VMIN 1, VTIME 0)
+    __store8(t + 32 + 16, 1)
+    __store8(t + 32 + 17, 0)
+    return __ccall32("tcsetattr", 0, 0, t) == 0
+}
+
+# columns * 65536 + rows, 0 if not a terminal
+fn __term_size() -> int {
+    p = __alloc_bytes(8)
+    __memzero(p, 8)
+    # TIOCGWINSZ
+    if __ccall32("ioctl", 1, 1074295912, p) != 0 and __ccall32("ioctl", 0, 1074295912, p) != 0 {
+        return 0
+    }
+    return __load16(p + 2) * 65536 + __load16(p)
+}
+
+# up to n bytes of keyboard input, waiting up to ms; 0 if none, -1 at the end
+fn __term_read(p: int, n: int, ms: int) -> int {
+    if not __socket_ready(0, ms) {
+        return 0
+    }
+    got = __os_read(0, p, n)
+    if got <= 0 {
+        return -1
+    }
+    return got
+}
+
+fn __unix_connect(path: string) -> int {
+    return -1
+}

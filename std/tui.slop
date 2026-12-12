@@ -1,0 +1,1612 @@
+# tui: full-screen terminal apps (menus, forms, dashboards, editors, games)
+#   use "tui"
+#   tui_start()
+#   while true {
+#       tui_clear()
+#       tui_box(0, 0, tui_width(), tui_height(), 0x5fafff, "Hello")
+#       tui_text(2, 2, "Press q to quit", 0xffffff, -1)
+#       tui_show()
+#       k = tui_key(100)
+#       if k.name == "q" {
+#           break
+#       }
+#   }
+#   tui_stop()
+#
+# Colors are 0xRRGGBB numbers; -1 is the terminal's own color. Positions
+# start at 0, 0 in the top left corner. Drawing goes to a hidden screen;
+# tui_show() sends only the cells that changed, in one write, so nothing
+# flickers. Works on Linux, macOS and Windows terminals.
+
+BOLD = 1
+DIM = 2
+ITALIC = 4
+UNDERLINE = 8
+REVERSE = 16
+STRIKE = 32
+
+# one key press, mouse action, paste or size change
+struct Key {
+    # "key", "mouse", "paste", "resize", "none" (nothing came in time), "end" (input closed)
+    kind: string,
+    # "a", "A", "enter", "esc", "tab", "backspace", "up", "f5", "ctrl+s",
+    # "alt+x", "shift+tab", "ctrl+up"; mouse: "left", "right", "middle",
+    # "wheel_up", "wheel_down", "drag", "move", "release"
+    name: string,
+    # the typed character (or pasted text), "" for other keys
+    text: string,
+    # where the mouse was (columns and rows from 0)
+    x: int,
+    y: int
+}
+
+__t_on = false
+__t_test = false
+__t_w = 80
+__t_h = 24
+__t_ch: array[int] = []
+__t_fg: array[int] = []
+__t_bg: array[int] = []
+__t_st: array[int] = []
+__t_och: array[int] = []
+__t_ofg: array[int] = []
+__t_obg: array[int] = []
+__t_ost: array[int] = []
+__t_in = ""
+__t_out = ""
+__t_cx = -1
+__t_cy = -1
+__t_colors = 2
+__t_quit_on_ctrl_c = true
+__t_moves = false
+__t_box = "round"
+# drawing stays inside this area (see tui_clip)
+__t_x0 = 0
+__t_y0 = 0
+__t_x1 = 80
+__t_y1 = 24
+
+# ============================================================================
+# start and stop
+# ============================================================================
+
+# takes over the terminal: full screen, keys one at a time, mouse on.
+# false if this is not a terminal (the program still runs; nothing is shown).
+fn tui_start() -> bool {
+    __t_test = false
+    __t_colors = __t_color_mode()
+    ok = __term_raw(true)
+    __t_on = ok
+    __t_resize_to_terminal()
+    s = "\e[?1049h\e[?25l\e[?1000h\e[?1002h\e[?1006h\e[?2004h\e[H\e[2J"
+    if __t_moves {
+        s = s + "\e[?1003h"
+    }
+    __t_write(s)
+    return ok
+}
+
+# gives the terminal back as it was
+fn tui_stop() {
+    if __t_test {
+        __t_test = false
+        return
+    }
+    __t_write("\e[0m\e[?1003l\e[?1002l\e[?1000l\e[?1006l\e[?2004l\e[?25h\e[?1049l")
+    __term_raw(false)
+    __t_on = false
+}
+
+# a pretend terminal of w x h cells for tests: nothing is written; keys come
+# from tui_feed and tui_screen() gives what would be on screen
+fn tui_test(w: int, h: int) {
+    __t_test = true
+    __t_on = false
+    __t_colors = 2
+    __t_in = ""
+    __t_resize(w, h)
+}
+
+# the next keys, as the terminal would send them (for tests)
+fn tui_feed(s: string) {
+    __t_in = __t_in + s
+}
+
+# what tui_show() sent last time (for tests)
+fn tui_last_output() -> string {
+    return __t_out
+}
+
+# Ctrl+C ends the program (after giving the terminal back) unless this is off;
+# then it comes in as the key "ctrl+c"
+fn tui_quit_on_ctrl_c(on: bool) {
+    __t_quit_on_ctrl_c = on
+}
+
+# report mouse moves without a button held ("move" keys), for hover effects
+fn tui_mouse_moves(on: bool) {
+    __t_moves = on
+    if __t_on {
+        if on {
+            __t_write("\e[?1003h")
+        } else {
+            __t_write("\e[?1003l")
+        }
+    }
+}
+
+fn tui_width() -> int {
+    return __t_w
+}
+
+fn tui_height() -> int {
+    return __t_h
+}
+
+# the terminal window's title
+fn tui_title(s: string) {
+    __t_write("\e]0;" + s + "\a")
+}
+
+fn tui_bell() {
+    __t_write("\a")
+}
+
+# ============================================================================
+# drawing
+# ============================================================================
+
+# blank screen in the terminal's colors
+fn tui_clear() {
+    tui_clip_off()
+    n = __t_w * __t_h
+    for i in 0..n {
+        __t_ch[i] = 32
+        __t_fg[i] = -1
+        __t_bg[i] = -1
+        __t_st[i] = 0
+    }
+}
+
+# drawing outside x, y, w, h is left out (until tui_clip_off)
+fn tui_clip(x: int, y: int, w: int, h: int) {
+    __t_x0 = __t_max(x, 0)
+    __t_y0 = __t_max(y, 0)
+    __t_x1 = __t_min(x + w, __t_w)
+    __t_y1 = __t_min(y + h, __t_h)
+}
+
+fn tui_clip_off() {
+    __t_x0 = 0
+    __t_y0 = 0
+    __t_x1 = __t_w
+    __t_y1 = __t_h
+}
+
+# text in the terminal's colors
+fn tui_put(x: int, y: int, s: string) {
+    tui_styled(x, y, s, -1, -1, 0)
+}
+
+# colored text; bg -1 keeps the background that is there
+fn tui_text(x: int, y: int, s: string, fg: int, bg: int) {
+    tui_styled(x, y, s, fg, bg, 0)
+}
+
+# colored text with a style: BOLD, DIM, ITALIC, UNDERLINE, REVERSE, STRIKE
+# (add them up: BOLD + UNDERLINE). Returns the x just after the text.
+fn tui_styled(x: int, y: int, s: string, fg: int, bg: int, style: int) -> int {
+    if y < __t_y0 or y >= __t_y1 {
+        return x + tui_width_of(s)
+    }
+    cx = x
+    i = 0
+    n = len(s)
+    while i < n {
+        c = __t_cp(s, i)
+        i += __t_cp_len(s, i)
+        if c == 10 {
+            continue
+        }
+        if c == 9 {
+            c = 32
+        }
+        w = __t_cw(c)
+        if w == 0 {
+            continue
+        }
+        if cx >= __t_x0 and cx + w <= __t_x1 {
+            __t_set(cx, y, c, fg, bg, style)
+            if w == 2 {
+                __t_set(cx + 1, y, -1, fg, bg, style)
+            }
+        }
+        cx += w
+    }
+    return cx
+}
+
+# text with tags: [b] bold, [i] italic, [u] underline, [dim], [rev],
+# [#ff8800] color, [on #202020] background, [/] back to plain.
+# "[[" is a plain "[". Returns the x just after the text.
+fn tui_markup(x: int, y: int, s: string) -> int {
+    fg = -1
+    bg = -1
+    st = 0
+    cx = x
+    i = 0
+    n = len(s)
+    run = ""
+    while i < n {
+        b = byte_at(s, i)
+        if b == 91 {
+            if i + 1 < n and byte_at(s, i + 1) == 91 {
+                run = run + "["
+                i += 2
+                continue
+            }
+            close = __t_find_from(s, "]", i)
+            if close < 0 {
+                run = run + slice(s, i, n)
+                break
+            }
+            cx = tui_styled(cx, y, run, fg, bg, st)
+            run = ""
+            tag = lower(trim(slice(s, i + 1, close)))
+            if tag == "/" {
+                fg = -1
+                bg = -1
+                st = 0
+            } else if tag == "b" {
+                st = st | BOLD
+            } else if tag == "i" {
+                st = st | ITALIC
+            } else if tag == "u" {
+                st = st | UNDERLINE
+            } else if tag == "dim" {
+                st = st | DIM
+            } else if tag == "rev" {
+                st = st | REVERSE
+            } else if tag == "s" {
+                st = st | STRIKE
+            } else if starts_with(tag, "on ") {
+                bg = __t_hex(trim(slice(tag, 3, len(tag))))
+            } else {
+                fg = __t_hex(tag)
+            }
+            i = close + 1
+        } else {
+            run = run + char_at(s, i)
+            i += 1
+        }
+    }
+    return tui_styled(cx, y, run, fg, bg, st)
+}
+
+# a filled rectangle of background color bg
+fn tui_fill(x: int, y: int, w: int, h: int, bg: int) {
+    for yy in __t_max(y, __t_y0)..__t_min(y + h, __t_y1) {
+        for xx in __t_max(x, __t_x0)..__t_min(x + w, __t_x1) {
+            __t_set(xx, yy, 32, -1, bg, 0)
+        }
+    }
+}
+
+# the line style of boxes: "round", "single", "double", "heavy" or "ascii"
+fn tui_box_style(kind: string) {
+    __t_box = kind
+}
+
+# a frame with an optional title in its top edge
+fn tui_box(x: int, y: int, w: int, h: int, fg: int, title: string) {
+    if w < 2 or h < 2 {
+        return
+    }
+    p = __t_box_chars()
+    tui_text(x, y, p[0] + repeat(p[4], w - 2) + p[1], fg, -1)
+    for yy in y + 1..y + h - 1 {
+        tui_text(x, yy, p[5], fg, -1)
+        tui_text(x + w - 1, yy, p[5], fg, -1)
+    }
+    tui_text(x, y + h - 1, p[2] + repeat(p[4], w - 2) + p[3], fg, -1)
+    if title != "" and w > 4 {
+        tui_styled(x + 2, y, " " + tui_fit(title, w - 6) + " ", fg, -1, BOLD)
+    }
+}
+
+# a line across, w cells long
+fn tui_hline(x: int, y: int, w: int, fg: int) {
+    if w > 0 {
+        tui_text(x, y, repeat(__t_box_chars()[4], w), fg, -1)
+    }
+}
+
+# a line down, h cells long
+fn tui_vline(x: int, y: int, h: int, fg: int) {
+    c = __t_box_chars()[5]
+    for yy in y..y + h {
+        tui_text(x, yy, c, fg, -1)
+    }
+}
+
+# shows the blinking cursor at x, y (for typing); tui_no_cursor() hides it
+fn tui_cursor(x: int, y: int) {
+    __t_cx = x
+    __t_cy = y
+}
+
+fn tui_no_cursor() {
+    __t_cx = -1
+    __t_cy = -1
+}
+
+# what is on the hidden screen, as plain text lines (for tests)
+fn tui_screen() -> string {
+    lines: array[string] = []
+    for y in 0..__t_h {
+        row = ""
+        for x in 0..__t_w {
+            c = __t_ch[y * __t_w + x]
+            if c >= 0 {
+                row = row + __t_utf8(c)
+            }
+        }
+        push(lines, __t_rtrim(row))
+    }
+    return join(lines, "\n")
+}
+
+# the character at x, y on the hidden screen
+fn tui_char_at(x: int, y: int) -> string {
+    if x < 0 or y < 0 or x >= __t_w or y >= __t_h {
+        return ""
+    }
+    c = __t_ch[y * __t_w + x]
+    if c < 0 {
+        return ""
+    }
+    return __t_utf8(c)
+}
+
+# the text color at x, y on the hidden screen
+fn tui_color_at(x: int, y: int) -> int {
+    if x < 0 or y < 0 or x >= __t_w or y >= __t_h {
+        return -1
+    }
+    return __t_fg[y * __t_w + x]
+}
+
+# puts the hidden screen on the terminal: only what changed, in one write
+fn tui_show() {
+    parts: array[string] = []
+    push(parts, "\e[?2026h")
+    at_x = -1
+    at_y = -1
+    cur_fg = -2
+    cur_bg = -2
+    cur_st = -1
+    for y in 0..__t_h {
+        x = 0
+        while x < __t_w {
+            i = y * __t_w + x
+            c = __t_ch[i]
+            w = 1
+            if c >= 0 and __t_cw(c) == 2 and x + 1 < __t_w {
+                w = 2
+            }
+            same = __t_och[i] == c and __t_ofg[i] == __t_fg[i] and __t_obg[i] == __t_bg[i] and __t_ost[i] == __t_st[i]
+            if same and w == 2 {
+                same = __t_och[i + 1] == __t_ch[i + 1]
+            }
+            if same or c < 0 {
+                # (the right half of a wide character is sent with its left half)
+                __t_och[i] = c
+                __t_ofg[i] = __t_fg[i]
+                __t_obg[i] = __t_bg[i]
+                __t_ost[i] = __t_st[i]
+                x += 1
+                continue
+            }
+            if at_x != x or at_y != y {
+                push(parts, "\e[" + str(y + 1) + ";" + str(x + 1) + "H")
+            }
+            fg = __t_fg[i]
+            bg = __t_bg[i]
+            st = __t_st[i]
+            if fg != cur_fg or bg != cur_bg or st != cur_st {
+                push(parts, __t_sgr(fg, bg, st))
+                cur_fg = fg
+                cur_bg = bg
+                cur_st = st
+            }
+            push(parts, __t_utf8(c))
+            for k in 0..w {
+                __t_och[i + k] = __t_ch[i + k]
+                __t_ofg[i + k] = fg
+                __t_obg[i + k] = bg
+                __t_ost[i + k] = st
+            }
+            x += w
+            at_x = x
+            at_y = y
+        }
+    }
+    push(parts, "\e[0m")
+    if __t_cx >= 0 and __t_cy >= 0 {
+        push(parts, "\e[" + str(__t_cy + 1) + ";" + str(__t_cx + 1) + "H\e[?25h")
+    } else {
+        push(parts, "\e[?25l")
+    }
+    push(parts, "\e[?2026l")
+    __t_out = join(parts, "")
+    __t_write(__t_out)
+}
+
+# draws everything again on the next tui_show (after other output messed it up)
+fn tui_redraw() {
+    n = __t_w * __t_h
+    for i in 0..n {
+        __t_och[i] = -2
+    }
+    __t_write("\e[0m\e[2J")
+}
+
+# ============================================================================
+# keys and the mouse
+# ============================================================================
+
+# the next key, mouse action, paste or size change; waits up to ms
+# milliseconds (0: just looks, -1: waits for ever)
+fn tui_key(ms: int) -> Key {
+    if __t_on and __t_resize_to_terminal() {
+        return Key("resize", "resize", "", __t_w, __t_h)
+    }
+    if __t_in == "" {
+        if __t_test {
+            return Key("none", "", "", 0, 0)
+        }
+        r = __t_fill_input(ms)
+        if r < 0 {
+            return Key("end", "", "", 0, 0)
+        }
+        if __t_in == "" {
+            if __t_on and __t_resize_to_terminal() {
+                return Key("resize", "resize", "", __t_w, __t_h)
+            }
+            return Key("none", "", "", 0, 0)
+        }
+    }
+    k = __t_parse()
+    if k.name == "ctrl+c" and __t_quit_on_ctrl_c and not __t_test {
+        tui_stop()
+        exit(130)
+    }
+    return k
+}
+
+# true if the mouse key k happened inside x, y, w, h
+fn tui_inside(k: Key, x: int, y: int, w: int, h: int) -> bool {
+    return k.kind == "mouse" and k.x >= x and k.x < x + w and k.y >= y and k.y < y + h
+}
+
+# true if k is a left click inside x, y, w, h
+fn tui_clicked(k: Key, x: int, y: int, w: int, h: int) -> bool {
+    return k.name == "left" and tui_inside(k, x, y, w, h)
+}
+
+# ============================================================================
+# text helpers
+# ============================================================================
+
+# how many cells the text takes (wide letters such as 漢 take 2)
+fn tui_width_of(s: string) -> int {
+    w = 0
+    i = 0
+    n = len(s)
+    while i < n {
+        w += __t_cw(__t_cp(s, i))
+        i += __t_cp_len(s, i)
+    }
+    return w
+}
+
+# the text cut to at most w cells, ending in … if it was cut
+fn tui_fit(s: string, w: int) -> string {
+    if w <= 0 {
+        return ""
+    }
+    if tui_width_of(s) <= w {
+        return s
+    }
+    out = ""
+    used = 0
+    i = 0
+    while i < len(s) {
+        c = __t_cp(s, i)
+        k = __t_cp_len(s, i)
+        cw = __t_cw(c)
+        if used + cw > w - 1 {
+            break
+        }
+        out = out + slice(s, i, i + k)
+        used += cw
+        i += k
+    }
+    return out + "…"
+}
+
+# the text padded with spaces (or cut) to exactly w cells
+fn tui_pad(s: string, w: int) -> string {
+    t = tui_fit(s, w)
+    return t + repeat(" ", w - tui_width_of(t))
+}
+
+# the text split into lines of at most w cells, breaking at spaces
+fn tui_wrap(s: string, w: int) -> array[string] {
+    out: array[string] = []
+    for para in split(s, "\n") {
+        line = ""
+        for word in split(para, " ") {
+            if line == "" {
+                line = word
+            } else if tui_width_of(line) + 1 + tui_width_of(word) <= w {
+                line = line + " " + word
+            } else {
+                push(out, line)
+                line = word
+            }
+            while tui_width_of(line) > w {
+                cut = __t_cut(line, w)
+                push(out, slice(line, 0, cut))
+                line = slice(line, cut, len(line))
+            }
+        }
+        push(out, line)
+    }
+    return out
+}
+
+# wrapped text in the area x, y, w, h; returns how many lines it needed
+fn tui_paragraph(x: int, y: int, w: int, h: int, s: string, fg: int) -> int {
+    lines = tui_wrap(s, w)
+    for i in 0..__t_min(len(lines), h) {
+        tui_text(x, y + i, lines[i], fg, -1)
+    }
+    return len(lines)
+}
+
+# 0xRRGGBB from red, green, blue (0-255 each)
+fn tui_rgb(r: int, g: int, b: int) -> int {
+    return (__t_clamp(r) << 16) | (__t_clamp(g) << 8) | __t_clamp(b)
+}
+
+# ============================================================================
+# widgets
+# ============================================================================
+
+# a spinning sign for "working": pass a counter that goes up
+fn tui_spinner(i: int) -> string {
+    frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    return frames[(i % 10 + 10) % 10]
+}
+
+# a bar w cells wide, filled to part (0.0 to 1.0), with smooth eighths
+fn tui_progress(x: int, y: int, w: int, part: float, fg: int, bg: int) {
+    p = part
+    if p < 0.0 {
+        p = 0.0
+    }
+    if p > 1.0 {
+        p = 1.0
+    }
+    eighths = int(p * float(w * 8) + 0.5)
+    full = eighths / 8
+    rest = eighths % 8
+    marks = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    s = repeat("█", full)
+    if rest > 0 and full < w {
+        s = s + marks[rest]
+    }
+    tui_fill(x, y, w, 1, bg)
+    tui_text(x, y, s, fg, bg)
+}
+
+# a scroll bar h cells tall for a view of h lines starting at top of total
+fn tui_scrollbar(x: int, y: int, h: int, top: int, total: int, fg: int) {
+    if total <= h or h < 1 {
+        return
+    }
+    size = __t_max(1, h * h / total)
+    at = (h - size) * top / __t_max(1, total - h)
+    for i in 0..h {
+        if i >= at and i < at + size {
+            tui_text(x, y + i, "┃", fg, -1)
+        } else {
+            tui_styled(x, y + i, "│", fg, -1, DIM)
+        }
+    }
+}
+
+# a button; focused ones are shown filled. Returns its width.
+fn tui_button(x: int, y: int, label: string, fg: int, focused: bool) -> int {
+    s = " " + label + " "
+    if focused {
+        tui_styled(x, y, s, 0x000000, fg, BOLD)
+    } else {
+        tui_styled(x, y, s, fg, -1, REVERSE)
+    }
+    return tui_width_of(s)
+}
+
+# a [x] check box with a label. Returns its width.
+fn tui_checkbox(x: int, y: int, label: string, on: bool, fg: int, focused: bool) -> int {
+    mark = "[ ] "
+    if on {
+        mark = "[x] "
+    }
+    st = 0
+    if focused {
+        st = REVERSE
+    }
+    return tui_styled(x, y, mark + label, fg, -1, st) - x
+}
+
+# a table: heads across the top, then rows (cells split by tabs); row pick
+# is highlighted. Column widths come from widths (0 = share what is left).
+fn tui_table(x: int, y: int, w: int, h: int, heads: array[string], widths: array[int], rows: array[string], pick: int, top: int, fg: int, hi: int) {
+    cols = len(heads)
+    if cols == 0 {
+        return
+    }
+    ws: array[int] = []
+    used = 0
+    free = 0
+    for i in 0..cols {
+        cw = 0
+        if i < len(widths) {
+            cw = widths[i]
+        }
+        push(ws, cw)
+        used += cw
+        if cw == 0 {
+            free += 1
+        }
+    }
+    left = w - used - (cols - 1)
+    for i in 0..cols {
+        if ws[i] == 0 {
+            ws[i] = __t_max(1, left / __t_max(free, 1))
+        }
+    }
+    cx = x
+    for i in 0..cols {
+        tui_styled(cx, y, tui_pad(heads[i], ws[i]), fg, -1, BOLD + UNDERLINE)
+        cx += ws[i] + 1
+    }
+    for r in 0..h - 1 {
+        at = top + r
+        if at >= len(rows) {
+            break
+        }
+        cells = split(rows[at], "\t")
+        bg = -1
+        st = 0
+        if at == pick {
+            bg = hi
+            st = BOLD
+        }
+        tui_fill(x, y + 1 + r, w, 1, bg)
+        cx = x
+        for i in 0..cols {
+            cell = ""
+            if i < len(cells) {
+                cell = cells[i]
+            }
+            tui_styled(cx, y + 1 + r, tui_pad(cell, ws[i]), fg, bg, st)
+            cx += ws[i] + 1
+        }
+    }
+}
+
+# tabs across the top: the picked one stands out. Returns the x of each tab
+# and, last, the end (for mouse clicks: see tui_tab_at).
+fn tui_tabs(x: int, y: int, names: array[string], pick: int, fg: int, hi: int) -> array[int] {
+    edges: array[int] = []
+    cx = x
+    for i in 0..len(names) {
+        push(edges, cx)
+        s = " " + names[i] + " "
+        if i == pick {
+            tui_styled(cx, y, s, 0x000000, hi, BOLD)
+        } else {
+            tui_styled(cx, y, s, fg, -1, 0)
+        }
+        cx += tui_width_of(s) + 1
+    }
+    push(edges, cx)
+    return edges
+}
+
+# which tab a click at column mx hit (-1: none), from tui_tabs' result
+fn tui_tab_at(edges: array[int], mx: int) -> int {
+    for i in 0..len(edges) - 1 {
+        if mx >= edges[i] and mx < edges[i + 1] - 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+# ---------- a list to pick from ----------
+struct ListBox {
+    items: array[string],
+    pick: int,
+    top: int,
+    height: int
+}
+
+fn list_box(items: array[string]) -> ListBox {
+    return ListBox(items, 0, 0, 10)
+}
+
+# up/down/page up/page down/home/end and the mouse wheel move the pick
+fn list_key(l: ListBox, k: Key) -> ListBox {
+    n = len(l.items)
+    if n == 0 {
+        return l
+    }
+    page = __t_max(1, l.height - 1)
+    if k.name == "up" or k.name == "k" {
+        l.pick -= 1
+    } else if k.name == "down" or k.name == "j" {
+        l.pick += 1
+    } else if k.name == "pageup" {
+        l.pick -= page
+    } else if k.name == "pagedown" {
+        l.pick += page
+    } else if k.name == "home" {
+        l.pick = 0
+    } else if k.name == "end" {
+        l.pick = n - 1
+    } else if k.name == "wheel_up" {
+        l.pick -= 3
+    } else if k.name == "wheel_down" {
+        l.pick += 3
+    }
+    l.pick = __t_max(0, __t_min(l.pick, n - 1))
+    return __t_list_scroll(l)
+}
+
+# a click on row y of a list drawn at list_y picks that row
+fn list_click(l: ListBox, k: Key, x: int, y: int, w: int) -> ListBox {
+    if tui_clicked(k, x, y, w, l.height) {
+        at = l.top + k.y - y
+        if at < len(l.items) {
+            l.pick = at
+        }
+    }
+    return l
+}
+
+# draws the list in x, y, w, h and remembers h; give the result back to the list
+fn list_draw(l: ListBox, x: int, y: int, w: int, h: int, fg: int, hi: int, focused: bool) -> ListBox {
+    l.height = h
+    l = __t_list_scroll(l)
+    n = len(l.items)
+    bar = n > h
+    iw = w
+    if bar {
+        iw = w - 1
+    }
+    for r in 0..h {
+        at = l.top + r
+        if at >= n {
+            break
+        }
+        if at == l.pick {
+            bg = hi
+            if not focused {
+                bg = 0x444444
+            }
+            tui_fill(x, y + r, iw, 1, bg)
+            tui_styled(x, y + r, " " + tui_fit(l.items[at], iw - 2), 0xffffff, bg, BOLD)
+        } else {
+            tui_text(x, y + r, " " + tui_fit(l.items[at], iw - 2), fg, -1)
+        }
+    }
+    if bar {
+        tui_scrollbar(x + w - 1, y, h, l.top, n, fg)
+    }
+    return l
+}
+
+# the picked item ("" when the list is empty)
+fn list_picked(l: ListBox) -> string {
+    if l.pick < 0 or l.pick >= len(l.items) {
+        return ""
+    }
+    return l.items[l.pick]
+}
+
+fn __t_list_scroll(l: ListBox) -> ListBox {
+    if l.pick < l.top {
+        l.top = l.pick
+    }
+    if l.pick >= l.top + l.height {
+        l.top = l.pick - l.height + 1
+    }
+    l.top = __t_max(0, __t_min(l.top, len(l.items) - l.height))
+    if l.top < 0 {
+        l.top = 0
+    }
+    return l
+}
+
+# ---------- a line of text to type in ----------
+struct TextBox {
+    text: string,
+    # the cursor, as a byte position in text
+    at: int,
+    # the first byte shown (the box scrolls for long text)
+    left: int,
+    # shown instead of the text when it is empty
+    hint: string,
+    # show * instead of the letters
+    secret: bool
+}
+
+fn text_box(text: string) -> TextBox {
+    return TextBox(text, len(text), 0, "", false)
+}
+
+# typing, backspace/delete, left/right/home/end, ctrl+left/right (words),
+# ctrl+u (clear) and pasting change the text
+fn text_key(t: TextBox, k: Key) -> TextBox {
+    n = len(t.text)
+    if k.kind == "paste" or (k.kind == "key" and k.text != "") {
+        add = replace(replace(k.text, "\r", ""), "\n", " ")
+        t.text = slice(t.text, 0, t.at) + add + slice(t.text, t.at, n)
+        t.at += len(add)
+    } else if k.name == "backspace" {
+        if t.at > 0 {
+            p = __t_prev(t.text, t.at)
+            t.text = slice(t.text, 0, p) + slice(t.text, t.at, n)
+            t.at = p
+        }
+    } else if k.name == "delete" {
+        if t.at < n {
+            q = t.at + __t_cp_len(t.text, t.at)
+            t.text = slice(t.text, 0, t.at) + slice(t.text, q, n)
+        }
+    } else if k.name == "left" {
+        if t.at > 0 {
+            t.at = __t_prev(t.text, t.at)
+        }
+    } else if k.name == "right" {
+        if t.at < n {
+            t.at += __t_cp_len(t.text, t.at)
+        }
+    } else if k.name == "home" or k.name == "ctrl+a" {
+        t.at = 0
+    } else if k.name == "end" or k.name == "ctrl+e" {
+        t.at = n
+    } else if k.name == "ctrl+left" or k.name == "alt+b" {
+        while t.at > 0 and byte_at(t.text, t.at - 1) == 32 {
+            t.at -= 1
+        }
+        while t.at > 0 and byte_at(t.text, t.at - 1) != 32 {
+            t.at -= 1
+        }
+    } else if k.name == "ctrl+right" or k.name == "alt+f" {
+        while t.at < n and byte_at(t.text, t.at) == 32 {
+            t.at += 1
+        }
+        while t.at < n and byte_at(t.text, t.at) != 32 {
+            t.at += 1
+        }
+    } else if k.name == "ctrl+u" {
+        t.text = ""
+        t.at = 0
+    } else if k.name == "ctrl+w" or k.name == "ctrl+backspace" {
+        e = t.at
+        while t.at > 0 and byte_at(t.text, t.at - 1) == 32 {
+            t.at -= 1
+        }
+        while t.at > 0 and byte_at(t.text, t.at - 1) != 32 {
+            t.at -= 1
+        }
+        t.text = slice(t.text, 0, t.at) + slice(t.text, e, n)
+    }
+    return t
+}
+
+# draws the box w cells wide; when focused the terminal cursor sits in it.
+# Give the result back to the box (it remembers how far it scrolled).
+fn text_draw(t: TextBox, x: int, y: int, w: int, fg: int, bg: int, focused: bool) -> TextBox {
+    shown = t.text
+    if t.secret {
+        shown = repeat("*", tui_width_of(t.text))
+    }
+    tui_fill(x, y, w, 1, bg)
+    if t.text == "" and not focused {
+        tui_styled(x, y, tui_fit(t.hint, w), fg, bg, DIM)
+        return t
+    }
+    if t.text == "" {
+        tui_styled(x, y, tui_fit(t.hint, w), fg, bg, DIM)
+        tui_cursor(x, y)
+        t.left = 0
+        return t
+    }
+    # keep the cursor in view
+    if t.at < t.left {
+        t.left = t.at
+    }
+    while tui_width_of(slice(t.text, t.left, t.at)) > w - 1 {
+        t.left += __t_cp_len(t.text, t.left)
+    }
+    if t.secret {
+        tui_text(x, y, slice(shown, t.left, len(shown)), fg, bg)
+    } else {
+        tui_text(x, y, __t_head(slice(t.text, t.left, len(t.text)), w), fg, bg)
+    }
+    if focused {
+        tui_cursor(x + tui_width_of(slice(t.text, t.left, t.at)), y)
+    }
+    return t
+}
+
+# ============================================================================
+# inside
+# ============================================================================
+
+fn __t_min(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn __t_max(a: int, b: int) -> int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn __t_clamp(v: int) -> int {
+    return __t_max(0, __t_min(v, 255))
+}
+
+fn __t_write(s: string) {
+    if __t_test {
+        return
+    }
+    __out_str(s)
+    __flush()
+}
+
+fn __t_set(x: int, y: int, c: int, fg: int, bg: int, st: int) {
+    if x < __t_x0 or y < __t_y0 or x >= __t_x1 or y >= __t_y1 {
+        return
+    }
+    i = y * __t_w + x
+    # writing over half of a wide character breaks the other half
+    old = __t_ch[i]
+    if old < 0 and x > 0 {
+        __t_ch[i - 1] = 32
+    }
+    if old >= 0 and __t_cw(old) == 2 and x + 1 < __t_w and c >= 0 {
+        __t_ch[i + 1] = 32
+    }
+    __t_ch[i] = c
+    __t_fg[i] = fg
+    if bg != -1 or c == 32 {
+        __t_bg[i] = bg
+    }
+    __t_st[i] = st
+}
+
+fn __t_resize(w: int, h: int) {
+    __t_w = __t_max(w, 1)
+    __t_h = __t_max(h, 1)
+    n = __t_w * __t_h
+    __t_ch = []
+    __t_fg = []
+    __t_bg = []
+    __t_st = []
+    __t_och = []
+    __t_ofg = []
+    __t_obg = []
+    __t_ost = []
+    for i in 0..n {
+        push(__t_ch, 32)
+        push(__t_fg, -1)
+        push(__t_bg, -1)
+        push(__t_st, 0)
+        push(__t_och, -2)
+        push(__t_ofg, -1)
+        push(__t_obg, -1)
+        push(__t_ost, 0)
+    }
+    tui_clip_off()
+}
+
+# true if the terminal's size changed (the screens are made new, all blank)
+fn __t_resize_to_terminal() -> bool {
+    sz = __term_size()
+    w = sz >> 16
+    h = sz & 65535
+    if sz == 0 {
+        w = 80
+        h = 24
+        cols = to_int(env("COLUMNS"))
+        rows = to_int(env("LINES"))
+        if cols > 0 {
+            w = cols
+        }
+        if rows > 0 {
+            h = rows
+        }
+    }
+    if w == __t_w and h == __t_h and len(__t_ch) == w * h {
+        return false
+    }
+    __t_resize(w, h)
+    __t_write("\e[0m\e[2J")
+    return true
+}
+
+# how many colors the terminal shows: 2 = all (24-bit), 1 = 256, 0 = none
+fn __t_color_mode() -> int {
+    if env("NO_COLOR") != "" {
+        return 0
+    }
+    force = lower(env("SLOP_COLORS"))
+    if force == "256" {
+        return 1
+    }
+    if force == "none" {
+        return 0
+    }
+    if force != "" {
+        return 2
+    }
+    ct = lower(env("COLORTERM"))
+    if ct == "truecolor" or ct == "24bit" {
+        return 2
+    }
+    if env("WT_SESSION") != "" or os_name() == "windows" {
+        return 2
+    }
+    prog = env("TERM_PROGRAM")
+    if prog == "iTerm.app" or prog == "vscode" or prog == "WezTerm" or prog == "ghostty" {
+        return 2
+    }
+    term = env("TERM")
+    if contains(term, "direct") or contains(term, "kitty") or contains(term, "alacritty") {
+        return 2
+    }
+    return 1
+}
+
+# the terminal codes for colors and style
+fn __t_sgr(fg: int, bg: int, st: int) -> string {
+    s = "\e[0"
+    if (st & 1) != 0 {
+        s = s + ";1"
+    }
+    if (st & 2) != 0 {
+        s = s + ";2"
+    }
+    if (st & 4) != 0 {
+        s = s + ";3"
+    }
+    if (st & 8) != 0 {
+        s = s + ";4"
+    }
+    if (st & 16) != 0 {
+        s = s + ";7"
+    }
+    if (st & 32) != 0 {
+        s = s + ";9"
+    }
+    if fg >= 0 and __t_colors > 0 {
+        s = s + ";" + __t_color(fg, 38)
+    }
+    if bg >= 0 and __t_colors > 0 {
+        s = s + ";" + __t_color(bg, 48)
+    }
+    return s + "m"
+}
+
+fn __t_color(c: int, base: int) -> string {
+    r = (c >> 16) & 255
+    g = (c >> 8) & 255
+    b = c & 255
+    if __t_colors == 2 {
+        return str(base) + ";2;" + str(r) + ";" + str(g) + ";" + str(b)
+    }
+    return str(base) + ";5;" + str(__t_256(r, g, b))
+}
+
+# the nearest of the 256 standard terminal colors
+fn __t_256(r: int, g: int, b: int) -> int {
+    ri = __t_level(r)
+    gi = __t_level(g)
+    bi = __t_level(b)
+    levels = [0, 95, 135, 175, 215, 255]
+    cube = 16 + 36 * ri + 6 * gi + bi
+    dc = __t_dist(r, g, b, levels[ri], levels[gi], levels[bi])
+    avg = (r + g + b) / 3
+    gi2 = __t_max(0, __t_min(23, (avg - 3) / 10))
+    gv = 8 + gi2 * 10
+    dg = __t_dist(r, g, b, gv, gv, gv)
+    if dg < dc {
+        return 232 + gi2
+    }
+    return cube
+}
+
+fn __t_level(v: int) -> int {
+    if v < 48 {
+        return 0
+    }
+    if v < 115 {
+        return 1
+    }
+    return (v - 35) / 40
+}
+
+fn __t_dist(a: int, b: int, c: int, x: int, y: int, z: int) -> int {
+    return (a - x) * (a - x) + (b - y) * (b - y) + (c - z) * (c - z)
+}
+
+fn __t_box_chars() -> array[string] {
+    if __t_box == "single" {
+        return ["┌", "┐", "└", "┘", "─", "│"]
+    }
+    if __t_box == "double" {
+        return ["╔", "╗", "╚", "╝", "═", "║"]
+    }
+    if __t_box == "heavy" {
+        return ["┏", "┓", "┗", "┛", "━", "┃"]
+    }
+    if __t_box == "ascii" {
+        return ["+", "+", "+", "+", "-", "|"]
+    }
+    return ["╭", "╮", "╰", "╯", "─", "│"]
+}
+
+fn __t_hex(s: string) -> int {
+    t = s
+    if starts_with(t, "#") {
+        t = slice(t, 1, len(t))
+    }
+    names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "grey", "orange", "pink", "purple"]
+    vals = [0, 15158332, 3066993, 15844367, 3447003, 10181046, 1752220, 15790320, 9807270, 9807270, 15105570, 16743115, 9442302]
+    for i in 0..len(names) {
+        if t == names[i] {
+            return vals[i]
+        }
+    }
+    v = 0
+    for i in 0..len(t) {
+        c = byte_at(t, i)
+        d = -1
+        if c >= 48 and c <= 57 {
+            d = c - 48
+        }
+        if c >= 97 and c <= 102 {
+            d = c - 87
+        }
+        if d < 0 {
+            return -1
+        }
+        v = v * 16 + d
+    }
+    if len(t) == 3 {
+        r = (v >> 8) & 15
+        g = (v >> 4) & 15
+        b = v & 15
+        return (r * 17 << 16) | (g * 17 << 8) | (b * 17)
+    }
+    return v
+}
+
+fn __t_find_from(s: string, sub: string, from: int) -> int {
+    r = find(slice(s, from, len(s)), sub)
+    if r < 0 {
+        return -1
+    }
+    return from + r
+}
+
+fn __t_rtrim(s: string) -> string {
+    n = len(s)
+    while n > 0 and byte_at(s, n - 1) == 32 {
+        n -= 1
+    }
+    return slice(s, 0, n)
+}
+
+# the character (code point) that starts at byte i
+fn __t_cp(s: string, i: int) -> int {
+    b = byte_at(s, i)
+    if b < 128 {
+        return b
+    }
+    n = len(s)
+    if b >= 240 and i + 3 < n {
+        return ((b & 7) << 18) | ((byte_at(s, i + 1) & 63) << 12) | ((byte_at(s, i + 2) & 63) << 6) | (byte_at(s, i + 3) & 63)
+    }
+    if b >= 224 and i + 2 < n {
+        return ((b & 15) << 12) | ((byte_at(s, i + 1) & 63) << 6) | (byte_at(s, i + 2) & 63)
+    }
+    if b >= 192 and i + 1 < n {
+        return ((b & 31) << 6) | (byte_at(s, i + 1) & 63)
+    }
+    return 65533
+}
+
+# how many bytes the character at byte i takes
+fn __t_cp_len(s: string, i: int) -> int {
+    b = byte_at(s, i)
+    k = 1
+    if b >= 240 {
+        k = 4
+    } else if b >= 224 {
+        k = 3
+    } else if b >= 192 {
+        k = 2
+    }
+    if i + k > len(s) {
+        return 1
+    }
+    return k
+}
+
+# the byte where the character before byte i starts
+fn __t_prev(s: string, i: int) -> int {
+    p = i - 1
+    while p > 0 and (byte_at(s, p) & 192) == 128 {
+        p -= 1
+    }
+    return p
+}
+
+# the first bytes of s that fit in w cells
+fn __t_cut(s: string, w: int) -> int {
+    used = 0
+    i = 0
+    while i < len(s) {
+        cw = __t_cw(__t_cp(s, i))
+        if used + cw > w {
+            break
+        }
+        used += cw
+        i += __t_cp_len(s, i)
+    }
+    if i == 0 and len(s) > 0 {
+        i = __t_cp_len(s, 0)
+    }
+    return i
+}
+
+fn __t_head(s: string, w: int) -> string {
+    return slice(s, 0, __t_cut(s, w))
+}
+
+# cells a character takes: 0 (joins the one before), 1 or 2
+fn __t_cw(c: int) -> int {
+    if c < 32 {
+        return 0
+    }
+    if c < 768 {
+        return 1
+    }
+    if (c >= 768 and c < 880) or (c >= 8203 and c <= 8207) or (c >= 65024 and c <= 65039) or c == 8205 {
+        return 0
+    }
+    if c < 4352 {
+        return 1
+    }
+    if c <= 4447 or (c >= 11904 and c <= 42191 and c != 12351) or (c >= 44032 and c <= 55203) or (c >= 63744 and c <= 64255) or (c >= 65040 and c <= 65049) or (c >= 65072 and c <= 65135) or (c >= 65280 and c <= 65376) or (c >= 65504 and c <= 65510) {
+        return 2
+    }
+    if (c >= 126976 and c <= 129791) or (c >= 131072 and c <= 262141) {
+        return 2
+    }
+    return 1
+}
+
+fn __t_utf8(c: int) -> string {
+    if c < 128 {
+        return chr(c)
+    }
+    b: array[int] = []
+    if c < 2048 {
+        push(b, 192 | (c >> 6))
+        push(b, 128 | (c & 63))
+    } else if c < 65536 {
+        push(b, 224 | (c >> 12))
+        push(b, 128 | ((c >> 6) & 63))
+        push(b, 128 | (c & 63))
+    } else {
+        push(b, 240 | (c >> 18))
+        push(b, 128 | ((c >> 12) & 63))
+        push(b, 128 | ((c >> 6) & 63))
+        push(b, 128 | (c & 63))
+    }
+    return __bytes_to_string(b)
+}
+
+# reads what the keyboard sent, waiting up to ms; -1 when input ended
+fn __t_fill_input(ms: int) -> int {
+    p = __alloc_bytes(4096)
+    start = clock_ns()
+    while true {
+        left = ms
+        if ms > 0 {
+            left = ms - (clock_ns() - start) / 1000000
+            if left < 0 {
+                left = 0
+            }
+        }
+        if ms < 0 {
+            left = 1000
+        }
+        got = __term_read(p, 4096, left)
+        if got < 0 {
+            return -1
+        }
+        if got > 0 {
+            __t_in = __t_in + __str(p, got)
+            return got
+        }
+        # a pause with nothing (or only events with no text): stop at the deadline
+        if ms >= 0 and (clock_ns() - start) / 1000000 >= ms {
+            return 0
+        }
+        if ms < 0 and __t_on {
+            sz = __term_size()
+            if sz != 0 and (sz >> 16 != __t_w or (sz & 65535) != __t_h) {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+# more input for a key that is not complete yet (a short wait)
+fn __t_more() -> bool {
+    if __t_test {
+        return false
+    }
+    return __t_fill_input(30) > 0
+}
+
+# takes one key off the front of the input
+fn __t_parse() -> Key {
+    b = byte_at(__t_in, 0)
+    if b == 27 {
+        if len(__t_in) == 1 and not __t_more() {
+            __t_in = ""
+            return Key("key", "esc", "", 0, 0)
+        }
+        b2 = byte_at(__t_in, 1)
+        if b2 == 91 or b2 == 79 {
+            return __t_parse_seq()
+        }
+        if b2 == 27 {
+            __t_in = slice(__t_in, 1, len(__t_in))
+            return Key("key", "esc", "", 0, 0)
+        }
+        # Alt + a key
+        __t_in = slice(__t_in, 1, len(__t_in))
+        k = __t_parse()
+        if k.kind == "key" {
+            k.name = "alt+" + k.name
+            k.text = ""
+        }
+        return k
+    }
+    if b >= 128 {
+        n = __t_cp_len(__t_in, 0)
+        while len(__t_in) < n and __t_more() {
+        }
+        n = __t_cp_len(__t_in, 0)
+        ch = slice(__t_in, 0, n)
+        __t_in = slice(__t_in, n, len(__t_in))
+        return Key("key", ch, ch, 0, 0)
+    }
+    __t_in = slice(__t_in, 1, len(__t_in))
+    if b == 13 or b == 10 {
+        return Key("key", "enter", "", 0, 0)
+    }
+    if b == 9 {
+        return Key("key", "tab", "", 0, 0)
+    }
+    if b == 127 or b == 8 {
+        return Key("key", "backspace", "", 0, 0)
+    }
+    if b == 0 {
+        return Key("key", "ctrl+space", "", 0, 0)
+    }
+    if b < 27 {
+        return Key("key", "ctrl+" + chr(b + 96), "", 0, 0)
+    }
+    if b < 32 {
+        names = ["ctrl+\\", "ctrl+]", "ctrl+^", "ctrl+_"]
+        return Key("key", names[b - 28], "", 0, 0)
+    }
+    if b == 32 {
+        return Key("key", "space", " ", 0, 0)
+    }
+    ch = chr(b)
+    return Key("key", ch, ch, 0, 0)
+}
+
+# ESC [ ... or ESC O ...
+fn __t_parse_seq() -> Key {
+    # wait for the whole sequence: it ends in a letter or ~
+    end = __t_seq_end()
+    while end < 0 and __t_more() {
+        end = __t_seq_end()
+    }
+    if end < 0 {
+        # not a sequence after all: Alt + [ or Alt + O
+        c = char_at(__t_in, 1)
+        __t_in = slice(__t_in, 2, len(__t_in))
+        return Key("key", "alt+" + c, "", 0, 0)
+    }
+    intro = byte_at(__t_in, 1)
+    body = slice(__t_in, 2, end)
+    fin = char_at(__t_in, end)
+    __t_in = slice(__t_in, end + 1, len(__t_in))
+    if intro == 91 and starts_with(body, "<") {
+        return __t_mouse(slice(body, 1, len(body)), fin)
+    }
+    parts = split(body, ";")
+    code = 0
+    mods = 1
+    if len(parts) > 0 and parts[0] != "" {
+        code = to_int(parts[0])
+    }
+    if len(parts) > 1 {
+        mods = to_int(parts[1])
+    }
+    name = ""
+    if fin == "~" {
+        if code == 200 {
+            return __t_paste()
+        }
+        if code == 8888 {
+            if __t_resize_to_terminal() {
+                return Key("resize", "resize", "", __t_w, __t_h)
+            }
+            return Key("none", "", "", 0, 0)
+        }
+        tilde = [0, 1, 2, 3, 4, 5, 6, 1, 4]
+        tnames = ["", "home", "insert", "delete", "end", "pageup", "pagedown"]
+        if code >= 1 and code <= 8 {
+            name = tnames[tilde[code]]
+        } else {
+            fkeys = [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24]
+            for i in 0..12 {
+                if fkeys[i] == code {
+                    name = "f" + str(i + 1)
+                }
+            }
+        }
+    } else {
+        letters = "ABCDHFPQRSZ"
+        lnames = ["up", "down", "right", "left", "home", "end", "f1", "f2", "f3", "f4", "shift+tab"]
+        at = find(letters, fin)
+        if at >= 0 {
+            name = lnames[at]
+        }
+        if fin == "I" or fin == "O" {
+            # focus in/out: ignore
+            return Key("none", "", "", 0, 0)
+        }
+    }
+    if name == "" {
+        return Key("none", "", "", 0, 0)
+    }
+    return Key("key", __t_mods(mods) + name, "", 0, 0)
+}
+
+# where the sequence at the front of the input ends (-1: not complete yet)
+fn __t_seq_end() -> int {
+    n = len(__t_in)
+    i = 2
+    if byte_at(__t_in, 1) == 79 {
+        if n > 2 {
+            return 2
+        }
+        return -1
+    }
+    while i < n {
+        c = byte_at(__t_in, i)
+        if (c >= 64 and c <= 126) and not (c == 91 and i == 2) {
+            if c != 60 {
+                return i
+            }
+        }
+        if i > 40 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn __t_mods(m: int) -> string {
+    v = m - 1
+    s = ""
+    if (v & 4) != 0 {
+        s = s + "ctrl+"
+    }
+    if (v & 2) != 0 {
+        s = s + "alt+"
+    }
+    if (v & 1) != 0 {
+        s = s + "shift+"
+    }
+    return s
+}
+
+# a mouse report: button ; column ; row, then M (press) or m (release)
+fn __t_mouse(body: string, fin: string) -> Key {
+    p = split(body, ";")
+    if len(p) < 3 {
+        return Key("none", "", "", 0, 0)
+    }
+    b = to_int(p[0])
+    x = to_int(p[1]) - 1
+    y = to_int(p[2]) - 1
+    name = ""
+    if (b & 64) != 0 {
+        name = "wheel_up"
+        if (b & 1) != 0 {
+            name = "wheel_down"
+        }
+    } else if fin == "m" {
+        name = "release"
+    } else if (b & 32) != 0 {
+        name = "drag"
+        if (b & 3) == 3 {
+            name = "move"
+        }
+    } else {
+        btn = ["left", "middle", "right", "release"]
+        name = btn[b & 3]
+    }
+    pre = ""
+    if (b & 16) != 0 {
+        pre = pre + "ctrl+"
+    }
+    if (b & 8) != 0 {
+        pre = pre + "alt+"
+    }
+    if (b & 4) != 0 {
+        pre = pre + "shift+"
+    }
+    return Key("mouse", pre + name, "", x, y)
+}
+
+# pasted text up to ESC [ 2 0 1 ~
+fn __t_paste() -> Key {
+    while find(__t_in, "\e[201~") < 0 and __t_more() {
+    }
+    e = find(__t_in, "\e[201~")
+    if e < 0 {
+        t = __t_in
+        __t_in = ""
+        return Key("paste", "paste", t, 0, 0)
+    }
+    t = slice(__t_in, 0, e)
+    __t_in = slice(__t_in, e + 6, len(__t_in))
+    return Key("paste", "paste", t, 0, 0)
+}
