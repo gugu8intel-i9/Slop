@@ -188,6 +188,9 @@ jobs:
             grep -q "20000 succeeded, 0 failed" h2load.txt
           fi
           kill %1
+      - name: window probe (temporary)
+        if: runner.os == 'Windows'
+        run: ${{ matrix.slop }} run tests/win_probe.slop || true
       - name: a real window (X11 under Xvfb on Linux, user32 on Windows, AppKit on macOS)
         run: |
           case "${{ runner.os }}" in
