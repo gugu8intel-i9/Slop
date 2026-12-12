@@ -4,7 +4,8 @@
    the board (slop_hal 1006/1007). Needs GNU C (gcc or clang): "&&label".
 
    Settings (define before building, e.g. -DSLOP_STACK_BYTES=16384):
-     SLOP_STACK_BYTES  stack for calls and values (default 32 KB)
+     SLOP_STACK_BYTES  stack for calls and values (default 16 KB; a program
+                       that needs more stops with "Slop: out of stack space")
      SLOP_UNALIGNED    allow 8-byte reads at any address (chips that trap)
 
    The board file defines:
@@ -58,9 +59,11 @@ void slop_exit(int code);
 #endif
 
 #ifndef SLOP_STACK_BYTES
-#define SLOP_STACK_BYTES 32768
+#define SLOP_STACK_BYTES 16384
 #endif
 #define SLOP_STACK_WORDS (SLOP_STACK_BYTES / 8)
+/* room kept below each function's values for the pushes inside it */
+#define SLOP_STACK_SPARE 256
 #define SLOP_NOINLINE __attribute__((noinline))
 
 #define W(x) ((u64)(uint32_t)(x))
@@ -208,6 +211,12 @@ void slop_exit(int code) {
     slop_code = code;
     longjmp(slop_jb, 1);
 }
+static SLOP_NOINLINE void slop_stack_full(void) {
+    static const char m[] = "Slop: out of stack space (calls nested too deep; raise SLOP_STACK_BYTES)\n";
+    slop_hal(1000, 2, (u64)(uintptr_t)m, sizeof m - 1, 0, 0, 0);
+    slop_exit(1);
+}
+#define SLOP_STACK_CHECK(p) do { if (__builtin_expect((p) < (u64)(uintptr_t)(slop_stack + SLOP_STACK_SPARE), 0)) slop_stack_full(); } while (0)
 static int slop_run(void);
 int slop_main(void) {
     if (setjmp(slop_jb)) return slop_code;

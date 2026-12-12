@@ -164,18 +164,55 @@ fn __bn_low_nonzero_all(r: array[int]) -> int {
     return 0
 }
 
+# a / b by long division, one bit at a time, with the remainder kept in place
+# (little memory); one extra item at the end: 1 if the remainder is not zero
 fn __bn_divmod(a: array[int], b: array[int]) -> array[int] {
     q: array[int] = []
-    r: array[int] = []
     i = __bn_bitlen(a) - 1
     qbits = i + 1
     for k in 0..(qbits + 31) / 32 {
         push(q, 0)
     }
+    nb = len(b)
+    # the remainder stays below 2b, so nb + 1 limbs hold it
+    r: array[int] = []
+    for k in 0..nb + 1 {
+        push(r, 0)
+    }
     while i >= 0 {
-        r = __bn_mul_add(r, 2, __bn_bit(a, i))
-        if __bn_cmp(r, b) >= 0 {
-            r = __bn_sub(r, b)
+        carry = __bn_bit(a, i)
+        for j in 0..nb + 1 {
+            v = (r[j] << 1) | carry
+            r[j] = v & 4294967295
+            carry = v >> 32
+        }
+        # r >= b ?
+        ge = true
+        if r[nb] == 0 {
+            j = nb - 1
+            while j >= 0 {
+                if r[j] != b[j] {
+                    ge = r[j] > b[j]
+                    break
+                }
+                j -= 1
+            }
+        }
+        if ge {
+            borrow = 0
+            for j in 0..nb + 1 {
+                bj = 0
+                if j < nb {
+                    bj = b[j]
+                }
+                v = r[j] - bj - borrow
+                borrow = 0
+                if v < 0 {
+                    v += 4294967296
+                    borrow = 1
+                }
+                r[j] = v
+            }
             q[i >> 5] = q[i >> 5] | (1 << (i & 31))
         }
         i -= 1
@@ -218,24 +255,47 @@ fn __bn_divsmall(a: array[int], d: int) -> array[int] {
     return out
 }
 
-# decimal digits of a big number
+# decimal digits of a big number (divides a copy in place, 9 digits at a time)
 fn __bn_decimal(a: array[int]) -> string {
     if len(a) == 0 {
         return "0"
     }
+    w: array[int] = []
+    for limb in a {
+        push(w, limb)
+    }
+    n = len(w)
     chunks: array[int] = []
-    while len(a) > 0 {
-        a = __bn_divsmall(a, 1000000000)
-        push(chunks, pop(a))
+    while n > 0 {
+        rem = 0
+        i = n - 1
+        while i >= 0 {
+            cur = (rem << 32) | w[i]
+            w[i] = cur / 1000000000
+            rem = cur % 1000000000
+            i -= 1
+        }
+        push(chunks, rem)
+        while n > 0 and w[n - 1] == 0 {
+            n -= 1
+        }
     }
-    out = __int_to_string(chunks[len(chunks) - 1])
-    i = len(chunks) - 2
-    while i >= 0 {
-        piece = __int_to_string(chunks[i])
-        out = out + __repeat("0", 9 - len(piece)) + piece
-        i -= 1
+    size = len(chunks) * 9
+    p = __alloc_bytes(size)
+    at = size
+    for c in chunks {
+        v = c
+        for k in 0..9 {
+            at -= 1
+            __store8(p + at, 48 + v % 10)
+            v = v / 10
+        }
     }
-    return out
+    start = 0
+    while start < size - 1 and __load8(p + start) == 48 {
+        start += 1
+    }
+    return __str(p + start, size - start)
 }
 
 # q * 2^e (plus a little more if sticky) rounded to the nearest 64-bit float, as bits
@@ -418,6 +478,12 @@ fn _slop_float_to_string(bits: int) -> string {
     if ex == 0 and frac == 0 {
         return sign + "0.0"
     }
+    if ex != 0 {
+        quick = __float_text_quick(bits)
+        if quick != "" {
+            return sign + quick
+        }
+    }
     m = frac
     e2 = -1074
     if ex != 0 {
@@ -430,11 +496,7 @@ fn _slop_float_to_string(bits: int) -> string {
     if e2 >= 0 {
         exact = __bn_decimal(__bn_shl(__bn_from(m), e2))
     } else {
-        f = __bn_from(m)
-        for k in 0..-e2 {
-            f = __bn_mul_add(f, 5, 0)
-        }
-        exact = __bn_decimal(f)
+        exact = _slop_m_times_5_pow(m, -e2)
         dexp = e2
     }
     best = exact
@@ -452,7 +514,7 @@ fn _slop_float_to_string(bits: int) -> string {
                 cexp += 1
                 cand = __slice(cand, 0, p)
             }
-            if p == 17 or __decimal_to_bits(__bn_digits(cand), cexp, neg) == bits {
+            if p == 17 or _slop_reads_back(cand, cexp, neg) == bits {
                 best = cand
                 bexp = cexp
                 break
@@ -465,6 +527,59 @@ fn _slop_float_to_string(bits: int) -> string {
         bexp += 1
     }
     return sign + __format_decimal(best, bexp)
+}
+
+# Fast path, little memory: the value is k / 10^d for a k of at most 15
+# digits. Dividing two exact floats rounds correctly, so if it gives the
+# value back, k / 10^d is the nearest 15-digit decimal: the same text the
+# exact method below finds. "" = not that kind of value.
+fn __float_text_quick(bits: int) -> string {
+    x = float_from_bits(bits & 9223372036854775807)
+    if x >= 1000000000000000.0 or x < 0.0001 {
+        return ""
+    }
+    p10 = 1.0
+    for d in 0..16 {
+        y = x * p10
+        if y >= 1000000000000000.0 {
+            return ""
+        }
+        k = int(y + 0.5)
+        if float(k) / p10 == x {
+            ds = __int_to_string(k)
+            e = -d
+            while len(ds) > 1 and __byte_at(ds, len(ds) - 1) == 48 {
+                ds = __slice(ds, 0, len(ds) - 1)
+                e += 1
+            }
+            return __format_decimal(ds, e)
+        }
+        p10 = p10 * 10.0
+    }
+    return ""
+}
+
+# decimal digits of m * 5^k. Multiplies in place: little memory. (Names
+# without __ get a memory frame of their own: the scratch work is freed.)
+fn _slop_m_times_5_pow(m: int, k: int) -> string {
+    f = __bn_from(m)
+    for step in 0..k {
+        carry = 0
+        for i in 0..len(f) {
+            v = f[i] * 5 + carry
+            f[i] = v & 4294967295
+            carry = v >> 32
+        }
+        if carry > 0 {
+            push(f, carry)
+        }
+    }
+    return __bn_decimal(f)
+}
+
+# the float bits that decimal text digits * 10^exp reads back as
+fn _slop_reads_back(digits: string, exp: int, neg: bool) -> int {
+    return __decimal_to_bits(__bn_digits(digits), exp, neg)
 }
 
 fn __bn_digits(s: string) -> array[int] {

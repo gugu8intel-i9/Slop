@@ -60,14 +60,18 @@ void slop_exit(int code);
 #define SLOP_HEAP_BYTES 0 /* 0: as much as is free */
 #endif
 #ifndef SLOP_KEEP_FREE
+#if SLOP_NO_WIFI
+#define SLOP_KEEP_FREE (20 * 1024) /* left for the system */
+#else
 #define SLOP_KEEP_FREE (56 * 1024) /* left for Wi-Fi and the system */
+#endif
 #endif
 
 #define PT(p) ((void *)(uintptr_t)(p))
 #define CS(p) ((const char *)(uintptr_t)(p))
 
-/* up to three blocks (internal RAM is in pieces): the biggest for long-lived
-   values, two more for the call-depth buckets */
+/* up to three blocks (internal RAM is in pieces), about a third each: for
+   top-level code, for functions, and for long-lived values */
 static unsigned char *heap_p[3];
 static size_t heap_n[3];
 
@@ -87,7 +91,7 @@ static void heap_init(void) {
     size_t left = total;
     for (int k = 0; k < 3; k++) {
         size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-        size_t want = k == 0 ? left / 2 : k == 1 ? left / 2 : left;
+        size_t want = k == 0 ? left / 3 : k == 1 ? left / 2 : left;
         if (want > big) want = big;
         while (want >= 4096 && !(heap_p[k] = calloc(1, want))) want = want * 3 / 4;
         if (!heap_p[k]) break;
