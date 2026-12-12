@@ -1,0 +1,112 @@
+# A terminal app: tabs, a list, a form, progress bars and the mouse.
+#   slop run examples/tui_demo.slop
+# Tab / shift+tab or a click moves between parts; q or ctrl+c quits.
+use "tui"
+
+accent = 0x5fafff
+green = 0x87d787
+gray = 0x8a8a8a
+
+tabs = ["Files", "Form", "Stats"]
+tab = 0
+files = list_box(["README.md", "compiler.slop", "std/tui.slop", "std/gui.slop", "examples/", "tests/", "runtime/", "bin/", "LICENSE", "MCU.md", "RENDER.md", "LOW_LEVEL.md"])
+name = text_box("")
+name.hint = "your name"
+pass = text_box("")
+pass.hint = "a password"
+pass.secret = true
+focus = 0
+agree = false
+saved = ""
+tick = 0
+edges: array[int] = []
+
+tui_start()
+tui_title("Slop TUI demo")
+while true {
+    w = tui_width()
+    h = tui_height()
+    tui_clear()
+    tui_fill(0, 0, w, 1, 0x262626)
+    tui_styled(1, 0, "◆ Slop", accent, 0x262626, BOLD)
+    edges = tui_tabs(9, 0, tabs, tab, 0xd0d0d0, accent)
+    tui_text(w - 12, 0, tui_spinner(tick) + " " + str(w) + "x" + str(h), gray, 0x262626)
+    if tab == 0 {
+        tui_box(0, 1, w / 2, h - 2, accent, "Files")
+        files = list_draw(files, 1, 2, w / 2 - 2, h - 4, 0xd0d0d0, 0x005f87, true)
+        tui_box(w / 2, 1, w - w / 2, h - 2, gray, "Preview")
+        tui_paragraph(w / 2 + 2, 3, w - w / 2 - 4, h - 6, "You picked " + list_picked(files) + ". Use the arrow keys, page up and down, the mouse wheel, or click a line.", 0xd0d0d0)
+    } else if tab == 1 {
+        tui_box(2, 2, 44, 11, accent, "Sign up")
+        tui_text(4, 4, "Name", gray, -1)
+        name = text_draw(name, 14, 4, 30, 0xffffff, 0x303030, focus == 0)
+        tui_text(4, 6, "Password", gray, -1)
+        pass = text_draw(pass, 14, 6, 30, 0xffffff, 0x303030, focus == 1)
+        tui_checkbox(4, 8, "I like terminals", agree, 0xd0d0d0, focus == 2)
+        tui_button(4, 10, "Save", green, focus == 3)
+        if focus > 1 {
+            tui_no_cursor()
+        }
+        if saved != "" {
+            tui_markup(4, 14, "[#87d787]✔[/] saved [b]" + saved + "[/]")
+        }
+    } else {
+        tui_box(2, 2, w - 4, 9, accent, "Load")
+        names = ["cpu", "ram", "disk", "net"]
+        for i in 0..4 {
+            part = float((tick * (i + 3)) % 100) / 100.0
+            tui_text(4, 4 + i, tui_pad(names[i], 5), gray, -1)
+            tui_progress(10, 4 + i, w - 22, part, green, 0x303030)
+            tui_text(w - 10, 4 + i, str(int(part * 100.0)) + "%", 0xd0d0d0, -1)
+        }
+        tui_table(2, 12, w - 4, h - 13, ["Name", "Size", "Kind"], [20, 8, 0], ["compiler.slop\t620 KB\tSlop", "std/tui.slop\t40 KB\tSlop", "README.md\t12 KB\ttext"], 1, 0, 0xd0d0d0, 0x005f87)
+    }
+    tui_text(1, h - 1, "tab: next  q: quit  mouse: click", gray, -1)
+    tui_show()
+
+    k = tui_key(100)
+    if k.kind == "none" {
+        tick += 1
+        continue
+    }
+    if k.name == "q" and not (tab == 1 and focus < 2) {
+        break
+    }
+    if k.name == "left" and tab != 1 {
+        tab = (tab + 2) % 3
+    } else if k.name == "right" and tab != 1 {
+        tab = (tab + 1) % 3
+    } else if k.name == "left" and tab == 1 and focus > 1 {
+        tab = 0
+    } else if k.kind == "mouse" and k.y == 0 and k.name == "left" {
+        t = tui_tab_at(edges, k.x)
+        if t >= 0 {
+            tab = t
+        }
+    } else if tab == 0 {
+        files = list_key(files, k)
+        files = list_click(files, k, 1, 2, w / 2 - 2)
+    } else if tab == 1 {
+        if k.name == "tab" or k.name == "down" {
+            focus = (focus + 1) % 4
+        } else if k.name == "shift+tab" or k.name == "up" {
+            focus = (focus + 3) % 4
+        } else if tui_clicked(k, 14, 4, 30, 1) {
+            focus = 0
+        } else if tui_clicked(k, 14, 6, 30, 1) {
+            focus = 1
+        } else if tui_clicked(k, 4, 8, 20, 1) {
+            agree = not agree
+        } else if tui_clicked(k, 4, 10, 6, 1) or (focus == 3 and k.name == "enter") {
+            saved = name.text
+        } else if focus == 2 and (k.name == "space" or k.name == "enter") {
+            agree = not agree
+        } else if focus == 0 {
+            name = text_key(name, k)
+        } else if focus == 1 {
+            pass = text_key(pass, k)
+        }
+    }
+}
+tui_stop()
+print("bye")

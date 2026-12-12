@@ -113,7 +113,7 @@ for s in shipped {
 }
 
 # 2. test programs: output must match tests/expected/<name>.txt exactly
-tests = ["array", "array_struct_string", "core", "features", "fib", "float", "function", "function_args", "hello_native", "method", "print", "struct", "sum_loop", "std", "thread", "use", "web", "crypto", "https", "websocket", "http2", "udp", "parallel", "gpu", "async", "npu", "matrix", "cpu", "ram", "speed", "fast"]
+tests = ["array", "array_struct_string", "core", "features", "fib", "float", "function", "function_args", "hello_native", "method", "print", "struct", "sum_loop", "std", "thread", "use", "web", "crypto", "https", "websocket", "http2", "udp", "parallel", "gpu", "async", "npu", "matrix", "cpu", "ram", "speed", "fast", "tui", "gui", "ccall_fp"]
 for name in tests {
     exe = tmp(name)
     if build("tests/" + name + ".slop", exe) {
@@ -152,7 +152,9 @@ checks = [
     Check("matmul", "same answers"),
     Check("render3d", "drew the scene"),
     Check("raytrace", "traced 640x360"),
-    Check("spin", "")
+    Check("spin", ""),
+    Check("gui_demo", ""),
+    Check("tui_demo", "")
 ]
 for c in checks {
     exe = tmp(c.name)

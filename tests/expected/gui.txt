@@ -1,0 +1,21 @@
+size 420x560
+text width 51 60
+fit: A long li…
+wrap: one two|three four|five six
+clicks 2
+sound 1
+volume 1.0
+name Béb!
+name Béb!Béb!
+fruit 1
+fruit 4
+color 2
+focus tab:Home
+focus button:Add one
+clicks 3
+round 0 255 1
+line 16711680
+drew 12 14
+put 65280
+light 16185078
+done

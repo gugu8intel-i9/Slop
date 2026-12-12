@@ -1,0 +1,29 @@
+# opens a real window for a moment (run by CI on each system; needs a screen)
+use "gui"
+
+if not gui_open("Slop check", 320, 240) {
+    print("no window")
+    exit(1)
+}
+gui_fps(60)
+frames = 0
+got = ""
+on = false
+while gui_frame() {
+    ui_heading("Hello ✓")
+    on = ui_checkbox("Box", on)
+    if ui_button("OK") {
+        on = true
+    }
+    frames += 1
+    if frames == 30 {
+        gui_set_clipboard("slop clipboard ✓")
+        got = gui_clipboard()
+        gui_close()
+    }
+}
+print(gui_backend())
+print("frames " + str(frames))
+print("size " + str(gui_width() >= 320 and gui_height() >= 240))
+print("picture " + str(gui_picture().px[2] == ui_color("background")))
+print("clipboard " + got)

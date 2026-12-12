@@ -1,0 +1,137 @@
+# A window with buttons, a form, a list, a spinning 3D ring and drawing.
+#   slop run examples/gui_demo.slop
+use "gui"
+
+if not gui_open("Slop window", 560, 600) {
+    print("no window here (on Linux, is DISPLAY set?)")
+    exit(1)
+}
+
+tab = 0
+clicks = 0
+name = ""
+secret = ""
+dark = true
+notify = true
+volume = 0.6
+size = 2
+fruit = 0
+fruits = ["Apple", "Banana", "Cherry", "Grape", "Lemon", "Mango", "Orange", "Pear", "Plum"]
+saved = ""
+angle = 0.0
+ring = mesh_torus(1.2, 0.45, 48, 24)
+pic = canvas(10, 10)
+dots: array[int] = []
+
+while gui_frame() {
+    tab = ui_tabs(["Form", "List", "3D", "Draw"], tab)
+    gui_fps(0)
+
+    if tab == 0 {
+        ui_heading("Hello!")
+        ui_label("Everything here is drawn by Slop itself: no libraries, the same on Linux, Windows and macOS.")
+        ui_space(4)
+        ui_panel("About you", 0)
+        name = ui_input_hint("name", name, "Your name")
+        secret = ui_password("pw", secret)
+        ui_row()
+        if ui_button_main("Save") or ui_entered("name") {
+            saved = "Saved " + name + " (" + str(len(secret)) + " letter password)"
+        }
+        if ui_button("Clear") {
+            name = ""
+            secret = ""
+            saved = ""
+        }
+        ui_end_row()
+        if saved != "" {
+            ui_colored(saved, ui_color("good"))
+        }
+        ui_end_panel()
+        ui_panel("Settings", 0)
+        dark = ui_toggle("Dark colors", dark)
+        notify = ui_checkbox("Tell me about new things", notify)
+        volume = ui_slider("Volume", volume, 0.0, 1.0)
+        ui_row()
+        if ui_radio("Small", size == 1) {
+            size = 1
+        }
+        if ui_radio("Medium", size == 2) {
+            size = 2
+        }
+        if ui_radio("Large", size == 3) {
+            size = 3
+        }
+        ui_end_row()
+        ui_end_panel()
+        if dark {
+            ui_theme("dark")
+        } else {
+            ui_theme("light")
+        }
+        ui_text_size(13 + size)
+    } else if tab == 1 {
+        ui_heading("Pick a fruit")
+        fruit = ui_list("fruits", fruits, fruit, 6)
+        ui_label("You picked " + fruits[fruit] + ". Arrow keys work too.")
+        ui_width(200)
+        fruit = ui_dropdown("again", fruits, fruit)
+        ui_space(8)
+        if ui_button("Clicked " + str(clicks) + " times") {
+            clicks += 1
+        }
+        ui_progress(float(clicks % 11) / 10.0)
+    } else if tab == 2 {
+        # 3D with "render", 60 times a second
+        gui_fps(60)
+        area = ui_area(380)
+        if pic.w != area[2] or pic.h != area[3] {
+            pic = canvas(area[2], area[3])
+        }
+        clear(pic, ui_color("panel"))
+        clear_depth(pic)
+        cam = camera(v3(0.0, 1.5, 5.0), v3(0.0, 0.0, 0.0), 45.0)
+        angle += 0.02
+        draw_mesh(pic, ring, mat_mul(rotate_y(angle), rotate_x(angle * 0.7)), cam, ui_color("accent"))
+        draw_text(pic, 12, 10, "Turning on the CPU", gui_height() / 40, ui_color("text"))
+        gui_draw(pic, area[0], area[1])
+        ui_note("60 pictures a second, drawn by the CPU.")
+    } else {
+        ui_heading("Draw with the mouse")
+        area = ui_area(380)
+        x = gui_mouse_x()
+        y = gui_mouse_y()
+        inside = ui_hover(area[0], area[1], area[2], area[3])
+        if inside and gui_mouse_down("left") {
+            push(dots, x - area[0])
+            push(dots, y - area[1])
+            gui_animate()
+        } else if len(dots) > 0 and dots[len(dots) - 1] != -1 {
+            # pen up: the next line starts fresh
+            push(dots, -1)
+        }
+        if gui_mouse_pressed("right") or gui_key_pressed("delete") {
+            dots = []
+        }
+        if pic.w != area[2] or pic.h != area[3] {
+            pic = canvas(area[2], area[3])
+        }
+        clear(pic, 16777215)
+        pen = 4.0 * gui_scale()
+        i = 0
+        while i + 1 < len(dots) {
+            if dots[i] == -1 {
+                i += 1
+                continue
+            }
+            if i + 3 < len(dots) and dots[i + 2] != -1 {
+                smooth_line(pic, float(dots[i]), float(dots[i + 1]), float(dots[i + 2]), float(dots[i + 3]), pen, ui_color("accent"))
+            } else {
+                fill_disc(pic, float(dots[i]), float(dots[i + 1]), pen / 2.0, ui_color("accent"))
+            }
+            i += 2
+        }
+        gui_draw(pic, area[0], area[1])
+        ui_note("Left button draws, right button or Delete clears.")
+    }
+}

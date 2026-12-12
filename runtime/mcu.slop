@@ -381,3 +381,21 @@ fn __socket_shutdown(fd: int) {
 fn __socket_ready(fd: int, ms: int) -> bool {
     return __syscall(1082, fd, ms) > 0
 }
+
+# ---------- the terminal (for use "tui"): a serial terminal shows the screen ----------
+fn __term_raw(on: bool) -> bool {
+    return true
+}
+
+fn __term_size() -> int {
+    return 0
+}
+
+fn __term_read(p: int, n: int, ms: int) -> int {
+    __sleep_ms(ms)
+    return 0
+}
+
+fn __unix_connect(path: string) -> int {
+    return -1
+}
