@@ -1,0 +1,43 @@
+# temporary: which part of making a window fails on Windows
+nt = __dl_load("ntdll.dll")
+k = __dl_load("kernel32.dll")
+u = __dl_load("user32.dll")
+gle = __dl_sym(k, "GetLastError")
+__ccall_ptr(__dl_sym(u, "IsGUIThread"), 1)
+g = __dl_load("gdi32.dll")
+cw = __dl_sym(u, "CreateWindowExW")
+hinst = __ccall_ptr(__dl_sym(k, "GetModuleHandleW"), 0)
+fn wide(s: string) -> int {
+    p = __alloc_bytes_in(2, len(s) * 2 + 2)
+    for i in 0..len(s) {
+        __store16(p + i * 2, byte_at(s, i))
+    }
+    __store16(p + len(s) * 2, 0)
+    return p
+}
+fn reg(name: string, proc: int, hi: int) -> int {
+    wc = __alloc_bytes_in(2, 80)
+    __memzero(wc, 80)
+    __store32(wc, 80)
+    __store32(wc + 4, 3)
+    __store64(wc + 8, proc)
+    __store64(wc + 24, hi)
+    __store64(wc + 64, wide(name))
+    return __ccall_ptr(__dl_sym(u, "RegisterClassExW"), wc) & 65535
+}
+fn try(label: string, cls: string, style: int, hi: int) {
+    h = __ccall_ptr(cw, 0, wide(cls), wide("t"), style, 0, 0, 200, 200, 0, 0, hi, 0)
+    print(label + " " + str(h != 0) + " err " + str(__i32(__ccall_ptr(gle))))
+}
+dwp = __dl_sym(u, "DefWindowProcW")
+ndwp = __dl_sym(nt, "NtdllDefWindowProc_W")
+print("procs " + str(dwp) + " " + str(ndwp))
+print("regA " + str(reg("ClassA", dwp, hinst)))
+try("A style0", "ClassA", 0, hinst)
+try("A overlapped", "ClassA", 13565952, hinst)
+try("A visible", "ClassA", 13565952 + 268435456, hinst)
+print("regB " + str(reg("ClassB", ndwp, hinst)))
+try("B style0", "ClassB", 0, hinst)
+print("regC " + str(reg("ClassC", dwp, 0)))
+try("C style0", "ClassC", 0, 0)
+try("static", "STATIC", 0, 0)
