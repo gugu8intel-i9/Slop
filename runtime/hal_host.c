@@ -19,6 +19,9 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <signal.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* macOS: SIGPIPE is ignored in main instead */
+#endif
 
 #ifndef SLOP_HEAP_BYTES
 #define SLOP_HEAP_BYTES (64u * 1024 * 1024)
