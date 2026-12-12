@@ -49,6 +49,7 @@ void slop_exit(int code);
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
+#include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #if SOC_DAC_SUPPORTED
@@ -736,6 +737,11 @@ u64 slop_hal(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 }
 
 void app_main(void) {
+    /* a missing sensor is reported to the program (ok: false), not as log
+       lines on every try; pin set-up messages are noise too */
+    esp_log_level_set("gpio", ESP_LOG_WARN);
+    esp_log_level_set("i2c", ESP_LOG_NONE);
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
     heap_init();
     int code = slop_main();
     fflush(stdout);
