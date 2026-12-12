@@ -1,0 +1,40 @@
+# temporary: the real window steps, one switched off at a time (PROBE env)
+m = env("PROBE")
+u = __dl_load("user32.dll")
+__ccall_ptr(__dl_sym(u, "IsGUIThread"), 1)
+g = __dl_load("gdi32.dll")
+k = __dl_load("kernel32.dll")
+gle = __dl_sym(k, "GetLastError")
+fn wide(s: string) -> int {
+    p = __alloc_bytes_in(2, len(s) * 2 + 16)
+    p = (p + 7) & -8
+    for i in 0..len(s) {
+        __store16(p + i * 2, byte_at(s, i))
+    }
+    __store16(p + len(s) * 2, 0)
+    return p
+}
+if m != "nodpi" {
+    __ccall_ptr(__dl_sym(u, "SetProcessDpiAwarenessContext"), -4)
+}
+hinst = __ccall_ptr(__dl_sym(k, "GetModuleHandleW"), 0)
+cls = wide("SlopWindow")
+wc = __alloc_bytes_in(2, 96)
+wc = (wc + 15) & -16
+__memzero(wc, 80)
+__store32(wc, 80)
+__store32(wc + 4, 3)
+__store64(wc + 8, __dl_sym(u, "DefWindowProcW"))
+__store64(wc + 24, hinst)
+if m != "noicon" {
+    __store64(wc + 32, __ccall_ptr(__dl_sym(u, "LoadIconW"), 0, 32512))
+    __store64(wc + 40, __ccall_ptr(__dl_sym(u, "LoadCursorW"), 0, 32512))
+}
+__store64(wc + 64, cls)
+print(m + " reg " + str(__ccall_ptr(__dl_sym(u, "RegisterClassExW"), wc) & 65535))
+x = 2147483648
+if m == "pos" {
+    x = 50
+}
+h = __ccall_ptr(__dl_sym(u, "CreateWindowExW"), 0, cls, wide("Slop check"), 13565952 + 268435456, x, x, 336, 279, 0, 0, hinst, 0)
+print(m + " hwnd " + str(h != 0) + " err " + str(__i32(__ccall_ptr(gle))))
