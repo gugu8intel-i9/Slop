@@ -1,0 +1,22 @@
+# temporary: which part of making a window fails on Windows
+use "gui"
+u = __dl_load("user32.dll")
+k = __dl_load("kernel32.dll")
+gle = __dl_sym(k, "GetLastError")
+cw = __dl_sym(u, "CreateWindowExW")
+hinst = __ccall_ptr(__dl_sym(k, "GetModuleHandleW"), 0)
+fn w16(s: string) -> int {
+    return __gw_wide(s)
+}
+print("user32 " + str(u != 0) + " cw " + str(cw != 0) + " hinst " + str(hinst))
+h = __ccall_ptr(cw, 0, w16("STATIC"), w16("t"), 0, 0, 0, 100, 100, 0, 0, hinst, 0)
+print("static hidden " + str(h) + " err " + str(__i32(__ccall_ptr(gle))))
+h = __ccall_ptr(cw, 0, w16("STATIC"), w16("t"), 13565952, 10, 10, 100, 100, 0, 0, 0, 0)
+print("static overlapped " + str(h) + " err " + str(__i32(__ccall_ptr(gle))))
+h = __ccall_ptr(cw, 0, w16("BUTTON"), 0, 0, 0, 0, 100, 100, 0, 0, 0, 0)
+print("button no title " + str(h) + " err " + str(__i32(__ccall_ptr(gle))))
+# a 5-argument call with a pointer in the 5th place: MessageBoxIndirect-free check
+r = __alloc_bytes(16)
+print("GetWindowRect " + str(__i32(__ccall_ptr(__dl_sym(u, "GetWindowRect"), __ccall_ptr(__dl_sym(u, "GetDesktopWindow")), r))) + " " + str(__i32(__load32(r + 8))))
+ok = gui_open("probe", 200, 100)
+print("gui_open " + str(ok) + " " + gui_error())
