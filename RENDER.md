@@ -24,30 +24,39 @@ Try the examples:
 
 ## Speed
 
-The scenes below are 1280 x 720 pixels, on a 4-core x86-64 machine:
+The scenes below are 1280 x 720 pixels, on a 4-core x86-64 machine. Each
+time includes clearing the picture.
 
 | Scene | Slop, 4 cores | Slop, 1 core | The same method in C (`gcc -O2`, 1 core) |
 |---|---|---|---|
-| ring of 40,000 lit, shiny triangles | 5 ms | 11 ms | 7 ms |
-| big textured cube | 3 ms | 9 ms | |
+| ring of 40,000 lit, shiny triangles | 2.1 ms | 6.5 ms | 4.5 ms |
+| big textured cube | 1.1 ms | 3.7 ms | |
+| clearing the picture | 0.16 ms | 0.54 ms | |
 
-`examples/render3d.slop` draws its whole 960 x 540 scene in about 20 ms.
-`examples/raytrace.slop` traces 640 x 360 pixels, 4 rays each, with
-reflections and shadows, in about 120 ms on 4 cores.
+The C version draws exactly the same picture. `examples/render3d.slop`
+draws its whole 960 x 540 scene in about 7 ms. `examples/raytrace.slop`
+traces 640 x 360 pixels, 4 rays each, with reflections and shadows, in about
+105 ms on 4 cores.
 
 How it gets there:
 
-- Corners are lit and projected once each, not once per triangle.
+- Corners are lit and projected once each, not once per triangle, on all
+  cores.
 - Triangles that face away are dropped before any pixel work.
-- Each pixel row is filled by stepping values (depth, color, texture spot)
-  instead of working them out again for every pixel, and a row stops as
-  soon as it leaves the triangle.
-- The picture is cut into strips of 32 rows that are filled on all cores at
-  once. The strips are the same on every machine, so a picture comes out
+- Each row of a triangle gets its first and last pixel straight from the
+  triangle's edges, so no time goes on pixels outside it. Along the row,
+  depth, color and texture spot are stepped instead of worked out again.
+- The picture is cut into strips of 32 rows. Sorting the triangles into
+  strips and filling the strips both run on all cores, and the strips are
+  dealt out to the cores in turn, so the busy middle of a picture is
+  shared. The strips are the same on every machine, so a picture comes out
   exactly the same whether 1 core or 64 cores drew it.
+- The lists the drawing works in are kept from one picture to the next.
+- Clearing writes the colors and depth straight into memory.
 - The compiler keeps the busiest float variables of a function in
-  registers, and reads and writes float list items straight from memory
-  (both help any number-heavy Slop code, not just this module).
+  registers, works out `float(...)`, `floor`, `ceil` and `sqrt` inside fast
+  float math, and reads and writes float list items straight from memory
+  (all of these help any number-heavy Slop code, not just this module).
 
 ## Pictures
 
