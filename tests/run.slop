@@ -296,6 +296,47 @@ for f in converted {
 }
 remove_file("slop-test-conv.slop")
 
+# 8. microcontrollers: the program as C, run on a simulated board when a C
+# compiler is here; the ESP32 and Arduino projects must be written
+mcu_c = "slop-test-board.c"
+log = run(stage, [stage, "--target", "c", "tests/board.slop", mcu_c])
+if run_status() != 0 {
+    fail("--target c did not compile tests/board.slop:\n" + log)
+} else {
+    cc = "/usr/bin/cc"
+    if not file_exists(cc) {
+        print("skip --target c run (no C compiler at " + cc + ")")
+    } else {
+        exe = tmp("board")
+        log = run(cc, [cc, "-O1", "-w", "-o", exe, mcu_c])
+        if run_status() != 0 {
+            fail("cc could not build the --target c output:\n" + log)
+        } else {
+            got = run_program(exe)
+            want = read_file("tests/expected/board.txt")
+            if got == want {
+                ok("--target c: board and sensors")
+            } else {
+                fail("--target c board printed:\n" + got + "\nexpected:\n" + want)
+            }
+        }
+    }
+}
+remove_file(mcu_c)
+for t in ["esp32", "arduino"] {
+    out = "slop-test-" + t
+    log = run(stage, [stage, "--target", t, "tests/fib.slop", out])
+    first = out + "/main/slop_program.c"
+    if t == "arduino" {
+        first = out + "/slop-test-arduino.ino"
+    }
+    if run_status() != 0 or not file_exists(first) {
+        fail("--target " + t + " did not write the project:\n" + log)
+    } else {
+        ok("--target " + t + " project")
+    }
+}
+
 print("")
 print(int_to_string(passed) + " passed, " + int_to_string(failures) + " failed")
 if failures > 0 {

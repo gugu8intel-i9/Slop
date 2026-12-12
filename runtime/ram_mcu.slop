@@ -1,0 +1,57 @@
+# Low-level RAM control on a microcontroller (see std/ram.slop). There is no
+# memory protection or paging: blocks come from the board's own heap.
+
+fn __ramx_page_size() -> int {
+    return 4096
+}
+
+# a block from the board, lined up on a 4 KB boundary; the real start is
+# kept in the 8 bytes before it
+fn __ramx_map(bytes: int) -> int {
+    raw = __syscall(1099, bytes + 4096 + 8)
+    if raw == 0 {
+        return 0
+    }
+    p = (raw + 8 + 4095) / 4096 * 4096
+    __store64(p - 8, raw)
+    return p
+}
+
+fn __ramx_map_huge(bytes: int) -> int {
+    return __ramx_map(bytes)
+}
+
+fn __ramx_unmap(p: int, bytes: int) {
+    if p != 0 {
+        __syscall(1098, __load64(p - 8))
+    }
+}
+
+fn __ramx_protect(p: int, bytes: int, bits: int) -> bool {
+    return true
+}
+
+fn __ramx_lock(p: int, bytes: int) -> bool {
+    return true
+}
+
+fn __ramx_unlock(p: int, bytes: int) -> bool {
+    return true
+}
+
+fn __ramx_advise(p: int, bytes: int, advice: int) -> bool {
+    return true
+}
+
+fn __ramx_total() -> int {
+    return __syscall(1007, 0) + __syscall(1007, 1) + __syscall(1007, 2)
+}
+
+fn __ramx_available() -> int {
+    free = __syscall(1016)
+    total = __ramx_total()
+    if free > total or free < 0 {
+        return total
+    }
+    return free
+}

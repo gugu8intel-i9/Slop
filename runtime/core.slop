@@ -5,7 +5,10 @@
 # Functions whose names start with __ have no memory frame of their own:
 # whatever they allocate lands in their caller's memory.
 
-__out_ptr = __alloc_in(2, 65536)
+# the print buffer: small on a microcontroller (__arch() 3), where every
+# line also goes out at once
+__out_cap = __io_size()
+__out_ptr = __alloc_in(2, __out_cap)
 __out_len = 0
 __threads_on = false
 __out_word = 0
@@ -16,6 +19,13 @@ __in_ptr = 0
 __in_len = 0
 __in_pos = 0
 __in_eof = false
+
+fn __io_size() -> int {
+    if __arch() == 3 {
+        return 256
+    }
+    return 65536
+}
 
 fn __write_all(fd: int, p: int, n: int) {
     while n > 0 {
@@ -38,9 +48,9 @@ fn __flush() {
 }
 
 fn __out_bytes(p: int, n: int) {
-    if __out_len + n > 65536 {
+    if __out_len + n > __out_cap {
         __flush()
-        if n > 65536 {
+        if n > __out_cap {
             __write_all(1, p, n)
             return
         }
@@ -50,11 +60,14 @@ fn __out_bytes(p: int, n: int) {
 }
 
 fn __out_byte(b: int) {
-    if __out_len >= 65536 {
+    if __out_len >= __out_cap {
         __flush()
     }
     __store8(__out_ptr + __out_len, b)
     __out_len += 1
+    if b == 10 and __arch() == 3 {
+        __flush()
+    }
 }
 
 fn __out_str(s: string) {
@@ -386,6 +399,9 @@ fn __eprint(s: string) {
 }
 
 fn __arch_name() -> string {
+    if __arch() == 3 {
+        return "mcu"
+    }
     if __arch() == 2 {
         return "arm64"
     }
@@ -845,12 +861,12 @@ fn __input_ended() -> bool {
 fn __input() -> string {
     __flush()
     if __in_ptr == 0 {
-        __in_ptr = __alloc_in(2, 65536)
+        __in_ptr = __alloc_in(2, __io_size())
     }
     out = ""
     while true {
         if __in_pos >= __in_len {
-            r = __os_read(0, __in_ptr, 65536)
+            r = __os_read(0, __in_ptr, __io_size())
             if r <= 0 {
                 __in_eof = true
                 return out
