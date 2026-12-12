@@ -47,7 +47,11 @@ void slop_arduino_begin(void);
 #endif
 #endif
 #ifndef SLOP_KEEP_FREE
-#define SLOP_KEEP_FREE (56u * 1024)
+#if SLOP_WIFI
+#define SLOP_KEEP_FREE (56u * 1024) /* left for Wi-Fi and the system */
+#else
+#define SLOP_KEEP_FREE (20u * 1024) /* left for the system */
+#endif
 #endif
 
 #define PT(p) ((void *)(uintptr_t)(p))

@@ -323,6 +323,29 @@ if run_status() != 0 {
     }
 }
 remove_file(mcu_c)
+# a sensor loop must run in a small heap: each pass's values are freed
+log = run(stage, [stage, "--target", "c", "tests/mcu_loop.slop", mcu_c])
+if run_status() != 0 {
+    fail("--target c did not compile tests/mcu_loop.slop:\n" + log)
+} else {
+    cc = "/usr/bin/cc"
+    if file_exists(cc) {
+        exe = tmp("mcu_loop")
+        log = run(cc, [cc, "-O1", "-w", "-DSLOP_HEAP_BYTES=24576", "-o", exe, mcu_c])
+        if run_status() != 0 {
+            fail("cc could not build tests/mcu_loop.slop as C:\n" + log)
+        } else {
+            got = run_program(exe)
+            want = read_file("tests/expected/mcu_loop.txt")
+            if got == want {
+                ok("--target c: sensor loop in a 24 KB heap")
+            } else {
+                fail("--target c sensor loop printed:\n" + got + "\nexpected:\n" + want)
+            }
+        }
+    }
+}
+remove_file(mcu_c)
 for t in ["esp32", "arduino"] {
     out = "slop-test-" + t
     log = run(stage, [stage, "--target", t, "tests/fib.slop", out])

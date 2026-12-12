@@ -115,10 +115,16 @@ while true {
 
 ## Memory and speed
 
-- An ESP32 gives Slop all its free memory but 56 KB (kept for Wi-Fi), plus
-  PSRAM when the board has it. Arduino boards get 128 KB by default.
+- An ESP32 gives Slop all its free memory but 56 KB (kept for Wi-Fi), or
+  but 20 KB when the program does not use Wi-Fi, plus PSRAM when the board
+  has it. Arduino boards get 128 KB by default.
 - Set a size when building the C: `-DSLOP_HEAP_BYTES=65536`, and
   `-DSLOP_KEEP_FREE=...` on ESP32.
+- A loop like `while true { r = bme280_read(s) ... }` frees each pass's
+  values when the pass ends, so it runs for ever in a few KB. That
+  includes variables set at the start of the loop and used only inside it.
+- The stack is 16 KB (`-DSLOP_STACK_BYTES=...`). A program that needs more
+  stops with "Slop: out of stack space" instead of crashing.
 - `print` writes each line as soon as it ends.
 - There is one CPU thread: `parallel for` runs as a normal loop, and
   `spawn` is not available.
