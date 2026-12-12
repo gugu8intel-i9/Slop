@@ -1,0 +1,342 @@
+# sensors: ready-made drivers for common sensors. See MCU.md.
+#   use "sensors"
+#   i2c_open(0, 21, 22, 400000)          # bus 0 on pins 21 (SDA) and 22 (SCL)
+#   bme = bme280_open(0, 0x76)
+#   w = bme280_read(bme)
+#   if w.ok {
+#       print(w.temp_c, w.humidity, w.pressure_hpa)
+#   }
+# Every reading has ok: false when the sensor did not answer or the data
+# was damaged on the wire, so a loose cable never gives a wrong number.
+
+use "board.slop"
+
+# temperature (C), humidity (%) and air pressure (hPa); a sensor without
+# one of them gives 0 for it
+struct Weather {
+    ok: bool,
+    temp_c: float,
+    humidity: float,
+    pressure_hpa: float
+}
+
+# acceleration in g, rotation in degrees a second
+struct Motion {
+    ok: bool,
+    ax: float,
+    ay: float,
+    az: float,
+    gx: float,
+    gy: float,
+    gz: float,
+    temp_c: float
+}
+
+struct Bme280 {
+    ok: bool,
+    bus: int,
+    addr: int,
+    cal: array[float]
+}
+
+fn __sn_bad_weather() -> Weather {
+    return Weather(false, 0.0, 0.0, 0.0)
+}
+
+fn __sn_u16(b: array[int], i: int) -> int {
+    return b[i] | (b[i + 1] << 8)
+}
+
+fn __sn_s16(v: int) -> int {
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+# turns a number into the range out_lo..out_hi as x goes from in_lo to in_hi
+fn map_range(x: float, in_lo: float, in_hi: float, out_lo: float, out_hi: float) -> float {
+    if in_hi == in_lo {
+        return out_lo
+    }
+    return out_lo + (x - in_lo) * (out_hi - out_lo) / (in_hi - in_lo)
+}
+
+# ---------- BME280 / BMP280: temperature, humidity, pressure (I2C 0x76 or 0x77) ----------
+
+fn bme280_open(bus: int, addr: int) -> Bme280 {
+    cal: array[float] = []
+    id = i2c_read_reg(bus, addr, 208, 1)
+    if len(id) != 1 or (id[0] != 96 and id[0] != 88) {
+        return Bme280(false, bus, addr, cal)
+    }
+    c = i2c_read_reg(bus, addr, 136, 26)
+    h = i2c_read_reg(bus, addr, 225, 7)
+    if len(c) != 26 or len(h) != 7 {
+        return Bme280(false, bus, addr, cal)
+    }
+    # T1 T2 T3, P1..P9
+    push(cal, float(__sn_u16(c, 0)))
+    push(cal, float(__sn_s16(__sn_u16(c, 2))))
+    push(cal, float(__sn_s16(__sn_u16(c, 4))))
+    push(cal, float(__sn_u16(c, 6)))
+    for k in 0..8 {
+        push(cal, float(__sn_s16(__sn_u16(c, 8 + k * 2))))
+    }
+    # H1..H6 (a BMP280 has no humidity: H1 = 0 and humidity stays 0)
+    push(cal, float(c[25]))
+    if id[0] == 88 {
+        for k in 0..5 {
+            push(cal, 0.0)
+        }
+    } else {
+        push(cal, float(__sn_s16(__sn_u16(h, 0))))
+        push(cal, float(h[2]))
+        h4 = (h[3] << 4) | (h[4] & 15)
+        if h4 >= 2048 {
+            h4 -= 4096
+        }
+        h5 = (h[5] << 4) | (h[4] >> 4)
+        if h5 >= 2048 {
+            h5 -= 4096
+        }
+        h6 = h[6]
+        if h6 >= 128 {
+            h6 -= 256
+        }
+        push(cal, float(h4))
+        push(cal, float(h5))
+        push(cal, float(h6))
+    }
+    # humidity x1, then temperature x1 and pressure x1 in normal mode, 1 s standby
+    i2c_write_reg(bus, addr, 242, 1)
+    i2c_write_reg(bus, addr, 245, 160)
+    i2c_write_reg(bus, addr, 244, 39)
+    return Bme280(true, bus, addr, cal)
+}
+
+fn bme280_read(s: Bme280) -> Weather {
+    if not s.ok {
+        return __sn_bad_weather()
+    }
+    r = i2c_read_reg(s.bus, s.addr, 247, 8)
+    if len(r) != 8 {
+        return __sn_bad_weather()
+    }
+    k = s.cal
+    adc_p = float((r[0] << 12) | (r[1] << 4) | (r[2] >> 4))
+    adc_t = float((r[3] << 12) | (r[4] << 4) | (r[5] >> 4))
+    adc_h = float((r[6] << 8) | r[7])
+    # the datasheet's formulas
+    v1 = (adc_t / 16384.0 - k[0] / 1024.0) * k[1]
+    d = adc_t / 131072.0 - k[0] / 8192.0
+    v2 = d * d * k[2]
+    t_fine = v1 + v2
+    temp = t_fine / 5120.0
+    v1 = t_fine / 2.0 - 64000.0
+    v2 = v1 * v1 * k[8] / 32768.0
+    v2 = v2 + v1 * k[7] * 2.0
+    v2 = v2 / 4.0 + k[6] * 65536.0
+    v1 = (k[5] * v1 * v1 / 524288.0 + k[4] * v1) / 524288.0
+    v1 = (1.0 + v1 / 32768.0) * k[3]
+    pressure = 0.0
+    if v1 != 0 {
+        p = 1048576.0 - adc_p
+        p = (p - v2 / 4096.0) * 6250.0 / v1
+        v1 = k[11] * p * p / 2147483648.0
+        v2 = p * k[10] / 32768.0
+        pressure = (p + (v1 + v2 + k[9]) / 16.0) / 100.0
+    }
+    hum = 0.0
+    if k[13] != 0 {
+        x = t_fine - 76800.0
+        x = (adc_h - (k[15] * 64.0 + k[16] / 16384.0 * x)) * (k[13] / 65536.0 * (1.0 + k[17] / 67108864.0 * x * (1.0 + k[14] / 67108864.0 * x)))
+        x = x * (1.0 - k[12] * x / 524288.0)
+        if x > 100 {
+            x = 100.0
+        }
+        if x < 0 {
+            x = 0.0
+        }
+        hum = x
+    }
+    return Weather(true, temp, hum, pressure)
+}
+
+# ---------- MPU6050 / MPU9250: motion (I2C 0x68 or 0x69) ----------
+
+fn mpu6050_open(bus: int, addr: int) -> bool {
+    id = i2c_read_reg(bus, addr, 117, 1)
+    if len(id) != 1 {
+        return false
+    }
+    # wake up; accelerometer +-2 g, gyro +-250 degrees a second
+    return i2c_write_reg(bus, addr, 107, 0) and i2c_write_reg(bus, addr, 28, 0) and i2c_write_reg(bus, addr, 27, 0)
+}
+
+fn mpu6050_read(bus: int, addr: int) -> Motion {
+    r = i2c_read_reg(bus, addr, 59, 14)
+    if len(r) != 14 {
+        return Motion(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    v: array[float] = []
+    for i in 0..7 {
+        push(v, float(__sn_s16((r[i * 2] << 8) | r[i * 2 + 1])))
+    }
+    return Motion(true, v[0] / 16384.0, v[1] / 16384.0, v[2] / 16384.0, v[4] / 131.0, v[5] / 131.0, v[6] / 131.0, v[3] / 340.0 + 36.53)
+}
+
+# ---------- SHT31 / SHT30 / SHT35: temperature and humidity (I2C 0x44 or 0x45) ----------
+
+fn __sn_crc8(b: array[int], i: int) -> int {
+    c = 255
+    for j in i..i + 2 {
+        c = c ^ b[j]
+        for k in 0..8 {
+            if (c & 128) != 0 {
+                c = ((c << 1) ^ 49) & 255
+            } else {
+                c = (c << 1) & 255
+            }
+        }
+    }
+    return c
+}
+
+fn sht31_read(bus: int, addr: int) -> Weather {
+    if not i2c_write(bus, addr, [36, 0]) {
+        return __sn_bad_weather()
+    }
+    delay_ms(16)
+    r = i2c_read(bus, addr, 6)
+    if len(r) != 6 or __sn_crc8(r, 0) != r[2] or __sn_crc8(r, 3) != r[5] {
+        return __sn_bad_weather()
+    }
+    t = -45.0 + 175.0 * float((r[0] << 8) | r[1]) / 65535.0
+    h = 100.0 * float((r[3] << 8) | r[4]) / 65535.0
+    return Weather(true, t, h, 0.0)
+}
+
+# ---------- BH1750: light in lux (I2C 0x23 or 0x5C) ----------
+
+fn bh1750_open(bus: int, addr: int) -> bool {
+    # power on, then measure all the time at 1 lux steps
+    return i2c_write(bus, addr, [1]) and i2c_write(bus, addr, [16])
+}
+
+# -1 when it did not answer
+fn bh1750_lux(bus: int, addr: int) -> float {
+    r = i2c_read(bus, addr, 2)
+    if len(r) != 2 {
+        return -1.0
+    }
+    return float((r[0] << 8) | r[1]) / 1.2
+}
+
+# ---------- HC-SR04: distance in cm by sound ----------
+
+# -1 when nothing echoed back (nothing closer than about 5 m)
+fn hcsr04_cm(trig_pin: int, echo_pin: int) -> float {
+    pin_mode(trig_pin, OUTPUT)
+    pin_mode(echo_pin, INPUT)
+    pin_write(trig_pin, false)
+    delay_us(2)
+    pin_write(trig_pin, true)
+    delay_us(10)
+    pin_write(trig_pin, false)
+    us = pulse_in(echo_pin, true, 30000)
+    if us <= 0 {
+        return -1.0
+    }
+    return float(us) / 58.0
+}
+
+# ---------- DHT11 / DHT22: temperature and humidity on one pin ----------
+# wait at least 1 s (DHT11) or 2 s (DHT22) between readings
+
+fn __sn_dht(pin: int, kind: int) -> array[int] {
+    out: array[int] = []
+    if not on_board() {
+        return out
+    }
+    p = __alloc_bytes(8)
+    if __syscall(1090, pin, kind, p) != 0 {
+        return out
+    }
+    for i in 0..5 {
+        push(out, __load8(p + i))
+    }
+    # all 0s also passes the checksum: a stuck line, not a reading
+    if ((out[0] + out[1] + out[2] + out[3]) & 255) != out[4] or (out[0] | out[1] | out[2] | out[3]) == 0 {
+        empty: array[int] = []
+        return empty
+    }
+    return out
+}
+
+fn dht11_read(pin: int) -> Weather {
+    b = __sn_dht(pin, 11)
+    if len(b) != 5 {
+        return __sn_bad_weather()
+    }
+    t = float(b[2]) + float(b[3] & 127) / 10.0
+    if (b[3] & 128) != 0 {
+        t = -t
+    }
+    return Weather(true, t, float(b[0]) + float(b[1]) / 10.0, 0.0)
+}
+
+fn dht22_read(pin: int) -> Weather {
+    b = __sn_dht(pin, 22)
+    if len(b) != 5 {
+        return __sn_bad_weather()
+    }
+    t = float(((b[2] & 127) << 8) | b[3]) / 10.0
+    if (b[2] & 128) != 0 {
+        t = -t
+    }
+    return Weather(true, t, float((b[0] << 8) | b[1]) / 10.0, 0.0)
+}
+
+# ---------- DS18B20: waterproof temperature probe (1-Wire, one per pin) ----------
+
+fn __sn_ow_crc(b: array[int]) -> int {
+    c = 0
+    for i in 0..8 {
+        x = b[i]
+        for k in 0..8 {
+            m = (c ^ x) & 1
+            c = c >> 1
+            if m != 0 {
+                c = c ^ 140
+            }
+            x = x >> 1
+        }
+    }
+    return c
+}
+
+# the temperature in C; ok is false when no probe answered
+fn ds18b20_read(pin: int) -> Weather {
+    if not on_board() or __syscall(1091, pin) != 1 {
+        return __sn_bad_weather()
+    }
+    __syscall(1092, pin, 204)
+    __syscall(1092, pin, 68)
+    delay_ms(750)
+    if __syscall(1091, pin) != 1 {
+        return __sn_bad_weather()
+    }
+    __syscall(1092, pin, 204)
+    __syscall(1092, pin, 190)
+    b: array[int] = []
+    for i in 0..9 {
+        push(b, __syscall(1093, pin) & 255)
+    }
+    # a stuck line reads all 0s (whose checksum is 0 too): the real chip
+    # always has the low 5 bits of its setup byte set
+    if __sn_ow_crc(b) != b[8] or (b[4] & 31) != 31 {
+        return __sn_bad_weather()
+    }
+    return Weather(true, float(__sn_s16(b[0] | (b[1] << 8))) / 16.0, 0.0, 0.0)
+}
