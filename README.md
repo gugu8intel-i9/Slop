@@ -211,6 +211,8 @@ Run `bin/slop run examples/benchmark.slop` to time a few more workloads on your 
 | [LEARN_SLOP_IN_10_MINUTES.md](LEARN_SLOP_IN_10_MINUTES.md) | a short tutorial |
 | [SLOP_CHEATSHEET.md](SLOP_CHEATSHEET.md) | one-page reference |
 | [RENDER.md](RENDER.md) | 3D and software rendering with `use "render"` |
+| [GUI.md](GUI.md) | windows with `use "gui"` |
+| [TUI.md](TUI.md) | terminal apps with `use "tui"` |
 | [LOW_LEVEL.md](LOW_LEVEL.md) | raw memory and CPU access, and the `cpu`, `ram` and `gpu` modules ([CPU](LOW_LEVEL_CPU.md), [RAM](LOW_LEVEL_RAM.md), [GPU](LOW_LEVEL_GPU.md)) |
 
 After changing `compiler.slop` or `runtime/`, rebuild the compilers (from any system) and run the tests:
@@ -424,6 +426,8 @@ Modules that come with Slop, built into `slop` itself (nothing to download). Put
 | `strings` | `pad_left`, `center`, `title_case`, `capitalize`, `words`, `lines`, `count`, `is_digit`, `trim_left`, `strip_suffix`, ... |
 | `random` | `random_int`, `random_float`, `coin_flip`, `pick_string`, `shuffle_ints`, `seed` |
 | `render` | 3D and 2D drawing on the CPU: `canvas`, `draw`, `mesh_torus`, `load_obj`, `camera`, `textured`, `save_bmp`, ray hits (see RENDER.md) |
+| `gui` | windows on Linux, Windows and macOS: `gui_open`, `gui_frame`, `ui_button`, `ui_input`, `ui_slider`, `ui_list`, `ui_dropdown`, `ui_tabs`, `draw_text`, `fill_round`, mouse, keys, clipboard (see GUI.md) |
+| `tui` | full-screen terminal apps: `tui_start`, `tui_box`, `tui_markup`, `tui_show`, `tui_key`, mouse, `list_box`, `text_box`, `tui_table`, `tui_progress` (see TUI.md) |
 | `board` | microcontrollers (ESP32, Arduino, Pico): `pin_mode`, `pin_write`, `analog_read`, `pwm`, `servo`, `neopixel`, `i2c_read_reg`, `spi_transfer`, `uart_open`, `wifi_connect`, `deep_sleep_ms` (see MCU.md) |
 | `sensors` | sensor drivers: BME280, MPU6050, SHT31, BH1750, DHT11/22, DS18B20, HC-SR04 (see MCU.md) |
 | `time` | `sleep(ms)`, `now_ms`, `elapsed_ms`, `format_duration` |
@@ -485,6 +489,32 @@ It has light with highlights, textures, fog, wireframes, `.obj` files and
 ray-tracing helpers. 40,000 lit triangles at 1280 x 720 take about 2 ms.
 See [RENDER.md](RENDER.md) and `examples/render3d.slop`,
 `examples/raytrace.slop` and `examples/spin.slop`.
+
+## Windows and terminal apps
+
+`use "gui"` opens real windows on Linux, Windows and macOS with nothing to
+install: buttons, text boxes, sliders, lists, menus, tabs, smooth text, and
+your own drawing (including 3D from `render`). It sleeps when nothing
+happens, and is sharp on high-resolution screens.
+
+```slop
+use "gui"
+
+gui_open("Hello", 400, 300)
+n = 0
+while gui_frame() {
+    if ui_button("Click me") {
+        n += 1
+    }
+    ui_label("Clicked " + str(n) + " times")
+}
+```
+
+`use "tui"` does the same in the terminal: boxes, colors, styled text, the
+mouse, lists, text boxes and tables, redrawing only what changed.
+
+See [GUI.md](GUI.md), [TUI.md](TUI.md), `examples/gui_demo.slop` and
+`examples/tui_demo.slop`.
 
 ## Using every CPU core
 

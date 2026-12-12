@@ -840,3 +840,92 @@ fn __socket_ready(fd: int, ms: int) -> bool {
     }
     return r != 0
 }
+
+# ---------- the terminal (for use "tui") ----------
+__term_saved = 0
+
+fn __ioctl(fd: int, req: int, arg: int) -> int {
+    if __arm() {
+        return __syscall(29, fd, req, arg)
+    }
+    return __syscall(16, fd, req, arg)
+}
+
+# keys one at a time, no echo, no line editing (on); or back as it was (off)
+fn __term_raw(on: bool) -> bool {
+    if __term_saved == 0 {
+        p = __alloc_bytes_in(2, 64)
+        # TCGETS
+        if __ioctl(0, 21505, p) != 0 {
+            return false
+        }
+        __term_saved = p
+    }
+    if not on {
+        # TCSETS
+        return __ioctl(0, 21506, __term_saved) == 0
+    }
+    t = __alloc_bytes(64)
+    __memcpy(t, __term_saved, 64)
+    # input: no BRKINT INPCK ISTRIP ICRNL IXON
+    i = __load32(t)
+    __store32(t, i - (i & 1330))
+    # local: no ISIG ICANON ECHO IEXTEN
+    l = __load32(t + 12)
+    __store32(t + 12, l - (l & 32779))
+    # 8-bit characters
+    __store32(t + 8, __load32(t + 8) | 48)
+    # read returns what is there (VTIME 0, VMIN 1)
+    __store8(t + 17 + 5, 0)
+    __store8(t + 17 + 6, 1)
+    return __ioctl(0, 21506, t) == 0
+}
+
+# columns * 65536 + rows, 0 if not a terminal
+fn __term_size() -> int {
+    p = __alloc_bytes(8)
+    __memzero(p, 8)
+    # TIOCGWINSZ
+    if __ioctl(1, 21523, p) != 0 and __ioctl(0, 21523, p) != 0 {
+        return 0
+    }
+    return __load16(p + 2) * 65536 + __load16(p)
+}
+
+# up to n bytes of keyboard input, waiting up to ms; 0 if none, -1 at the end
+fn __term_read(p: int, n: int, ms: int) -> int {
+    if not __socket_ready(0, ms) {
+        return 0
+    }
+    got = __os_read(0, p, n)
+    if got <= 0 {
+        return -1
+    }
+    return got
+}
+
+# connects to a local socket at path ("@name": the hidden kind); -1 if it can't
+fn __unix_connect(path: string) -> int {
+    n = len(path)
+    if n == 0 or n > 106 {
+        return -1
+    }
+    a = __alloc_bytes(112)
+    __memzero(a, 112)
+    __store8(a, 1)
+    __memcpy(a + 2, __str_ptr(path), n)
+    size = 3 + n
+    if __byte_at(path, 0) == 64 {
+        __store8(a + 2, 0)
+        size = 2 + n
+    }
+    fd = __syscall(__sock_nr(0), 1, 1, 0)
+    if fd < 0 {
+        return -1
+    }
+    if __syscall(__sock_nr(5), fd, a, size) < 0 {
+        __os_close(fd)
+        return -1
+    }
+    return fd
+}

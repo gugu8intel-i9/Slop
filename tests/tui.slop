@@ -1,0 +1,47 @@
+use "tui"
+
+tui_test(30, 8)
+tui_clear()
+tui_box(0, 0, 30, 8, 0x5fafff, "Menu")
+tui_text(2, 2, "Hello, terminal!", 0xffffff, -1)
+tui_markup(2, 3, "[b]bold[/] and [#ff0000]red[/] [[x]")
+tui_text(2, 4, "漢字 wide", 0x00ff00, -1)
+tui_progress(2, 5, 10, 0.55, 0x00ff00, -1)
+tui_show()
+print(tui_screen())
+print(len(tui_last_output()) > 100)
+# nothing changed: almost nothing is sent
+tui_show()
+print(len(tui_last_output()))
+tui_text(2, 2, "J", 0xffffff, -1)
+tui_show()
+print(contains(tui_last_output(), "J"), len(tui_last_output()) < 60)
+
+# keys
+tui_feed("a\r\e[A\e[1;5C\e[3~\eOP\e[15~\x01\ex\e[<0;5;3M\e[<64;1;1M\e[200~pasted\e[201~é")
+for i in 0..13 {
+    k = tui_key(0)
+    print(k.kind, k.name, k.text, k.x, k.y)
+}
+print(tui_key(0).kind)
+
+# a list and a text box
+l = list_box(["one", "two", "three", "four", "five"])
+l.height = 3
+l = list_key(l, Key("key", "down", "", 0, 0))
+l = list_key(l, Key("key", "end", "", 0, 0))
+print(l.pick, l.top, list_picked(l))
+t = text_box("hi")
+for c in [" ", "w", "o"] {
+    t = text_key(t, Key("key", c, c, 0, 0))
+}
+t = text_key(t, Key("key", "backspace", "", 0, 0))
+t = text_key(t, Key("key", "home", "", 0, 0))
+t = text_key(t, Key("key", ">", ">", 0, 0))
+print(t.text, t.at)
+tui_clear()
+l = list_draw(l, 0, 0, 12, 3, -1, 0x0000ff, true)
+t = text_draw(t, 0, 4, 10, -1, -1, true)
+print(tui_screen())
+print(tui_width_of("漢字ab"), tui_fit("hello world", 6), tui_pad("ab", 4) + "|")
+print(join(tui_wrap("the quick brown fox jumps over", 10), "|"))

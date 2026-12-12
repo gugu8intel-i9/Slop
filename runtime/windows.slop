@@ -631,3 +631,207 @@ fn __socket_ready(fd: int, ms: int) -> bool {
     __store8(p + 9, 1)
     return __ccall32("WSAPoll", p, 1, ms) != 0
 }
+
+# ---------- the terminal (for use "tui") ----------
+__term_in_mode = -1
+__term_out_mode = -1
+__term_cp = 0
+__term_buf = 0
+__term_hi = 0
+
+# keys one at a time, no echo, no line editing (on); or back as it was (off)
+fn __term_raw(on: bool) -> bool {
+    hin = __std_handle(0)
+    hout = __std_handle(1)
+    m = __scratch() + 56
+    if __term_in_mode < 0 {
+        __store64(m, 0)
+        if __ccall32("GetConsoleMode", hin, m) == 0 {
+            return false
+        }
+        __term_in_mode = __load64(m) & 4294967295
+        __store64(m, 0)
+        __ccall32("GetConsoleMode", hout, m)
+        __term_out_mode = __load64(m) & 4294967295
+        __term_cp = __ccall32("GetConsoleOutputCP")
+    }
+    if not on {
+        __ccall32("SetConsoleMode", hin, __term_in_mode)
+        __ccall32("SetConsoleMode", hout, __term_out_mode)
+        if __term_cp > 0 {
+            __ccall32("SetConsoleOutputCP", __term_cp)
+        }
+        return true
+    }
+    # input: keys as terminal text (VIRTUAL_TERMINAL_INPUT), window size and
+    # mouse events, no quick edit; no line editing, echo or Ctrl+C handling
+    if __ccall32("SetConsoleMode", hin, 512 + 128 + 16 + 8) == 0 {
+        return false
+    }
+    # output: terminal codes (VIRTUAL_TERMINAL_PROCESSING), no auto newline
+    __ccall32("SetConsoleMode", hout, 1 + 4 + 8)
+    __ccall32("SetConsoleOutputCP", 65001)
+    return true
+}
+
+# columns * 65536 + rows, 0 if not a terminal
+fn __term_size() -> int {
+    p = __alloc_bytes(32)
+    __memzero(p, 32)
+    if __ccall32("GetConsoleScreenBufferInfo", __std_handle(1), p) == 0 {
+        return 0
+    }
+    w = __load16(p + 14) - __load16(p + 10) + 1
+    h = __load16(p + 16) - __load16(p + 12) + 1
+    return (w & 65535) * 65536 + (h & 65535)
+}
+
+# one UTF-16 unit of a key as UTF-8 at p; returns the bytes written
+fn __term_utf8(p: int, u: int) -> int {
+    if u >= 55296 and u < 56320 {
+        __term_hi = u
+        return 0
+    }
+    c = u
+    if u >= 56320 and u < 57344 {
+        if __term_hi == 0 {
+            return 0
+        }
+        c = 65536 + (__term_hi - 55296) * 1024 + (u - 56320)
+        __term_hi = 0
+    }
+    if c < 128 {
+        __store8(p, c)
+        return 1
+    }
+    if c < 2048 {
+        __store8(p, 192 | (c >> 6))
+        __store8(p + 1, 128 | (c & 63))
+        return 2
+    }
+    if c < 65536 {
+        __store8(p, 224 | (c >> 12))
+        __store8(p + 1, 128 | ((c >> 6) & 63))
+        __store8(p + 2, 128 | (c & 63))
+        return 3
+    }
+    __store8(p, 240 | (c >> 18))
+    __store8(p + 1, 128 | ((c >> 12) & 63))
+    __store8(p + 2, 128 | ((c >> 6) & 63))
+    __store8(p + 3, 128 | (c & 63))
+    return 4
+}
+
+# writes text at p, returns its length
+fn __term_put(p: int, s: string) -> int {
+    __memcpy(p, __str_ptr(s), len(s))
+    return len(s)
+}
+
+# up to n bytes of keyboard input, waiting up to ms; 0 if none, -1 at the end.
+# Keys arrive as terminal text; mouse and size events are turned into the same
+# text a terminal would send.
+fn __term_read(p: int, n: int, ms: int) -> int {
+    hin = __std_handle(0)
+    if __term_in_mode < 0 {
+        # not a console (a pipe or a file)
+        got = __os_read(0, p, n)
+        if got <= 0 {
+            return -1
+        }
+        return got
+    }
+    if __ccall32("WaitForSingleObject", hin, ms) != 0 {
+        return 0
+    }
+    if __term_buf == 0 {
+        __term_buf = __alloc_bytes_in(2, 20 * 32)
+    }
+    cnt = __scratch() + 56
+    __store64(cnt, 0)
+    room = n / 40
+    if room > 32 {
+        room = 32
+    }
+    if room < 1 {
+        room = 1
+    }
+    if __ccall32("ReadConsoleInputW", hin, __term_buf, room, cnt) == 0 {
+        return -1
+    }
+    k = __load64(cnt) & 4294967295
+    at = 0
+    for i in 0..k {
+        r = __term_buf + i * 20
+        kind = __load16(r)
+        if kind == 1 {
+            # a key: only presses give text
+            if __load32(r + 4) != 0 {
+                u = __load16(r + 14)
+                if u != 0 {
+                    times = __load16(r + 8)
+                    if times < 1 {
+                        times = 1
+                    }
+                    for t in 0..times {
+                        if at + 4 <= n {
+                            at += __term_utf8(p + at, u)
+                        }
+                    }
+                }
+            }
+        }
+        if kind == 2 and at + 24 <= n {
+            # the mouse, as an SGR report: ESC [ < button ; x ; y M (or m)
+            x = __load16(r + 4) + 1
+            y = __load16(r + 6) + 1
+            btn = __load32(r + 8)
+            flags = __load32(r + 16)
+            code = -1
+            down = true
+            if (flags & 4) != 0 {
+                # the wheel: up when the high word is positive
+                code = 65
+                if (btn >> 16) < 32768 {
+                    code = 64
+                }
+            } else {
+                if (btn & 1) != 0 {
+                    code = 0
+                } else {
+                    if (btn & 2) != 0 {
+                        code = 2
+                    } else {
+                        if (btn & 4) != 0 {
+                            code = 1
+                        } else {
+                            code = 0
+                            down = false
+                        }
+                    }
+                }
+                if (flags & 1) != 0 and down {
+                    code += 32
+                }
+                if (flags & 1) != 0 and not down {
+                    code = 35
+                    down = true
+                }
+            }
+            end = "M"
+            if not down {
+                end = "m"
+            }
+            at += __term_put(p + at, "\e[<" + __int_to_string(code) + ";" + __int_to_string(x) + ";" + __int_to_string(y) + end)
+        }
+        if kind == 4 and at + 8 <= n {
+            # the window changed size: a code only Slop's tui reads
+            at += __term_put(p + at, "\e[8888~")
+        }
+    }
+    return at
+}
+
+fn __unix_connect(path: string) -> int {
+    return -1
+}

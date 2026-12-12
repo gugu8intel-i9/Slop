@@ -188,5 +188,21 @@ jobs:
             grep -q "20000 succeeded, 0 failed" h2load.txt
           fi
           kill %1
+      - name: a real window (X11 under Xvfb on Linux, user32 on Windows, AppKit on macOS)
+        run: |
+          case "${{ runner.os }}" in
+            Linux)
+              sudo apt-get install -y -q xvfb > /dev/null
+              xvfb-run -a -s "-screen 0 1024x768x24" ${{ matrix.slop }} run tests/gui_window.slop | tee gui-out.txt
+              want=x11 ;;
+            Windows) ${{ matrix.slop }} run tests/gui_window.slop | tee gui-out.txt; want=win32 ;;
+            macOS) ${{ matrix.slop }} run tests/gui_window.slop | tee gui-out.txt; want=cocoa ;;
+          esac
+          tr -d '\r' < gui-out.txt > gui.txt
+          grep -qx "$want" gui.txt
+          grep -qx "frames 30" gui.txt
+          grep -qx "size 1" gui.txt
+          grep -qx "picture 1" gui.txt
+          grep -qx "clipboard slop clipboard ✓" gui.txt
       - name: https to a real site (system certificates and name lookup)
         run: ${{ matrix.slop }} run examples/fetch.slop https://github.com/

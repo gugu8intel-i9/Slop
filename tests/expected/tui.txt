@@ -1,0 +1,37 @@
+╭─ Menu ─────────────────────╮
+│                            │
+│ Hello, terminal!           │
+│ bold and red [x]           │
+│ 漢字 wide                  │
+│ █████▌                     │
+│                            │
+╰────────────────────────────╯
+true
+26
+true true
+key a a 0 0
+key enter  0 0
+key up  0 0
+key ctrl+right  0 0
+key delete  0 0
+key f1  0 0
+key f5  0 0
+key ctrl+a  0 0
+key alt+x  0 0
+mouse left  4 2
+mouse wheel_up  0 0
+paste paste pasted 0 0
+key é é 0 0
+none
+4 2 five
+>hi w 1
+ three     │
+ four      │
+ five      ┃
+
+>hi w
+
+
+
+6 hello… ab  |
+the quick|brown fox|jumps over
