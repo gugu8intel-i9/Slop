@@ -149,7 +149,10 @@ checks = [
     Check("fetch", ""),
     Check("gpu", "ran on"),
     Check("npu", "1 xor 1 = 0"),
-    Check("matmul", "same answers")
+    Check("matmul", "same answers"),
+    Check("render3d", "drew the scene"),
+    Check("raytrace", "traced 640x360"),
+    Check("spin", "")
 ]
 for c in checks {
     exe = tmp(c.name)
@@ -164,6 +167,13 @@ for c in checks {
                 fail("examples/" + c.name + ".slop printed:\n" + got)
             }
         }
+    }
+}
+
+# the pictures the examples saved
+for pic in ["render3d.bmp", "raytrace.bmp"] {
+    if file_exists(pic) {
+        remove_file(pic)
     }
 }
 

@@ -14,3 +14,6 @@ tests/*
 tests/*.exe
 .build/
 .claude/
+# pictures saved by the render examples
+/render3d.bmp
+/raytrace.bmp
