@@ -2,7 +2,7 @@
 use "gui"
 
 if not gui_open("Slop check", 320, 240) {
-    print("no window")
+    print("no window: " + gui_error())
     exit(1)
 }
 gui_fps(60)

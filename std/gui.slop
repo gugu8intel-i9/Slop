@@ -26,6 +26,7 @@ use "tui.slop"
 # the window
 # ============================================================================
 __g_kind = ""
+__g_error = ""
 __g_open = false
 __g_w = 0
 __g_h = 0
@@ -88,6 +89,9 @@ fn gui_open(title: string, w: int, h: int) -> bool {
         }
     }
     if not ok {
+        if __g_error == "" {
+            __g_error = "no window system found"
+        }
         return false
     }
     __g_open = true
@@ -104,6 +108,11 @@ fn gui_test(w: int, h: int) {
     __g_h = h
     __g_scale = 1.0
     __g_resize_canvas()
+}
+
+# why gui_open gave false ("" if it did not)
+fn gui_error() -> string {
+    return __g_error
 }
 
 # which kind of window this is: "x11", "win32", "cocoa", "test" or ""
@@ -2274,6 +2283,7 @@ __gx_state = 0
 fn __gx_open(title: string, w: int, h: int) -> bool {
     d = env("DISPLAY")
     if d == "" {
+        __g_error = "DISPLAY is not set (no X11 or Wayland desktop)"
         return false
     }
     # DISPLAY: ":0", ":1.0", "unix:0", "localhost:10.0", "/path/to/socket:0"
@@ -2312,11 +2322,13 @@ fn __gx_open(title: string, w: int, h: int) -> bool {
         fd = __socket_connect(ip, 6000 + num)
     }
     if fd < 0 {
+        __g_error = "could not reach the display " + d
         return false
     }
     __gx_fd = fd
     __gx_in = ""
     if not __gx_setup(rest) {
+        __g_error = "the display " + d + " said no (login cookie?)"
         __os_close(fd)
         __gx_fd = -1
         return false
@@ -3067,6 +3079,7 @@ fn __gw_open(title: string, w: int, h: int) -> bool {
     __gw_gdi = __dl_load("gdi32.dll")
     __gw_kernel = __dl_load("kernel32.dll")
     if __gw_user == 0 or __gw_gdi == 0 or __gw_kernel == 0 {
+        __g_error = "could not load user32, gdi32 or kernel32"
         return false
     }
     fns: array[int] = []
@@ -3106,7 +3119,9 @@ fn __gw_open(title: string, w: int, h: int) -> bool {
     __store64(wc + 32, __ccall_ptr(__gw_sym(__gw_user, "LoadIconW"), 0, 32512))
     __store64(wc + 40, __ccall_ptr(__gw_sym(__gw_user, "LoadCursorW"), 0, 32512))
     __store64(wc + 64, cls)
-    __ccall_ptr(__gw_sym(__gw_user, "RegisterClassExW"), wc)
+    if (__ccall_ptr(__gw_sym(__gw_user, "RegisterClassExW"), wc) & 65535) == 0 {
+        __g_error = "RegisterClassExW failed: " + str(__gw_last_error())
+    }
     # the outside size that gives this inside size
     style = 13565952 + 268435456
     r = __alloc_bytes(16)
@@ -3119,6 +3134,7 @@ fn __gw_open(title: string, w: int, h: int) -> bool {
     oh = __i32(__load32(r + 12)) - __i32(__load32(r + 4))
     __gw_hwnd = __ccall_ptr(__gw_sym(__gw_user, "CreateWindowExW"), 0, cls, __gw_wide(title), style, 2147483648, 2147483648, ow, oh, 0, 0, hinst, 0)
     if __gw_hwnd == 0 {
+        __g_error = __g_error + " CreateWindowExW failed: " + str(__gw_last_error()) + " (" + str(ow) + "x" + str(oh) + ")"
         return false
     }
     __gw_msg = __alloc_bytes_in(2, 64)
@@ -3130,6 +3146,10 @@ fn __gw_open(title: string, w: int, h: int) -> bool {
     }
     __gw_size()
     return true
+}
+
+fn __gw_last_error() -> int {
+    return __i32(__ccall_ptr(__gw_sym(__gw_kernel, "GetLastError")))
 }
 
 fn __gw_close() {
@@ -3576,6 +3596,7 @@ fn __gm_open(title: string, w: int, h: int) -> bool {
     __gm_cf = __dl_load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     qc = __dl_load("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
     if __gm_objc == 0 or appkit == 0 or __gm_cg == 0 or __gm_cf == 0 or qc == 0 {
+        __g_error = "could not load AppKit"
         return false
     }
     __gm_send = __dl_sym(__gm_objc, "objc_msgSend")
@@ -3601,6 +3622,7 @@ fn __gm_open(title: string, w: int, h: int) -> bool {
         __gm_win = __ccall_ptr(__gm_send, win, __gm_sel("initWithContentRect:styleMask:backing:defer:"), style, 2, 0, 0, 0, 0, fw, fh)
     }
     if __gm_win == 0 {
+        __g_error = "could not make the window"
         return false
     }
     __gm_m1(__gm_win, "setReleasedWhenClosed:", 0)
