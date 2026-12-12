@@ -158,6 +158,12 @@ let g_body_to: int = 0
 let g_wt_name: array[string] = []
 let g_wt_val: array[int] = []
 let g_wt_cut: int = 0
+let g_fwt_cut: int = 0
+let g_wt_raw: array[int] = []
+let g_fl_names: array[string] = []
+let g_fla_names: array[string] = []
+let g_fparam_n: array[string] = []
+let g_fparam_t: array[string] = []
 # calls of the function to itself at the end of a return become a jump back
 # to its start (g_self_lbl); `return x + f(...)` keeps x in a hidden local
 # (g_acc_off) that every return adds in.
@@ -2756,7 +2762,7 @@ fn add_local(name: string, t: string) -> int {
                 promote = false
             }
         }
-        if promote and t == "float" {
+        if promote and t == "float" and float_reg_ok(name) {
             for x in 0..8 {
                 let xo = g_xreg_owner[x]
                 if xo < 0 or xo >= g_lc_n {
@@ -3272,8 +3278,72 @@ fn fq_after_ok(p: int) -> bool {
     return true
 }
 
+# xs[i] of a local float list, with i made of whole-number locals and
+# numbers joined by + - *: the token after ], else -1
+fn fq_elem(p: int) -> int {
+    if g_tk_kind[p] != 1 or not is_sym_at(p + 1, "[") {
+        return -1
+    }
+    let li = find_local(g_tk_text[p])
+    if li < 0 or g_lc_type[li] != "array[float]" {
+        return -1
+    }
+    let q = simple_elem(p)
+    if q < 0 or not fq_after_ok(q) {
+        return -1
+    }
+    return q
+}
+
+# name[i] with i made of whole-number locals and numbers joined by + - *:
+# the token after ], else -1
+fn simple_elem(p: int) -> int {
+    if g_tk_kind[p] != 1 or not is_sym_at(p + 1, "[") {
+        return -1
+    }
+    let q = p + 2
+    let want_atom = true
+    while not is_sym_at(q, "]") {
+        let k = g_tk_kind[q]
+        if want_atom {
+            if k == 3 {
+                q += 1
+            } else if k == 1 {
+                let ns = tk_at(q + 1)
+                if kind_at(q + 1) == 5 and (ns == "(" or ns == "[" or ns == ".") {
+                    return -1
+                }
+                let lj = find_local(g_tk_text[q])
+                if lj < 0 or g_lc_type[lj] != "int" {
+                    return -1
+                }
+                q += 1
+            } else {
+                return -1
+            }
+        } else {
+            if not (is_sym_at(q, "+") or is_sym_at(q, "-") or is_sym_at(q, "*")) {
+                return -1
+            }
+            q += 1
+        }
+        want_atom = not want_atom
+        if q - p > 12 {
+            return -1
+        }
+    }
+    if want_atom {
+        return -1
+    }
+    return q + 1
+}
+
 # checks: return the token after the part, or -1 when it does not qualify
 fn fq_atom(p: int, d: int) -> int {
+    let qe = fq_elem(p)
+    if qe >= 0 {
+        return qe
+    }
     if g_tk_kind[p] == 7 {
         if fq_after_ok(p + 1) {
             return p + 1
@@ -3407,6 +3477,23 @@ fn fx_load_atom(d: int) {
             fx_from_gpr(d, 1)
         }
         g_pos += 1
+        return
+    }
+    if fq_elem(g_pos) >= 0 {
+        # straight from the list: index in rax, bounds checked, then a load
+        let lo = g_lc_off[find_local(tk())]
+        g_pos += 2
+        need_int(gen_expr(), "[]")
+        expect("]")
+        e_lea(1, 5, lo)
+        e_index("array[float]")
+        if arm() {
+            a32(4248829952 + d)
+        } else {
+            emit3(242, 15, 16)
+            emit(d * 8)
+        }
+        g_fx_rv[d] = ""
         return
     }
     let name = tk()
@@ -7715,6 +7802,34 @@ fn gen_assign() {
         }
         return
     }
+    let eli = -1
+    if op == "=" and (lt == "int" or lt == "float" or lt == "bool") and simple_elem(lhs_at) == after {
+        eli = find_local(name)
+        if eli >= 0 and not is_array_t(g_lc_type[eli]) {
+            eli = -1
+        }
+    }
+    if eli >= 0 {
+        # xs[i] = v: the value waits in a spare register while the
+        # simple index is worked out, then goes straight to memory
+        g_pos = after + 1
+        let saved_want2 = g_want
+        g_want = lt
+        let et = coerce(gen_expr(), lt)
+        g_want = saved_want2
+        if et != lt {
+            err("cannot assign " + et + " to " + name + " item (" + lt + ")")
+        }
+        let end2 = g_pos
+        e_mov_rr(6, 0)
+        g_pos = lhs_at + 2
+        need_int(gen_expr(), "[]")
+        e_lea(1, 5, g_lc_off[eli])
+        e_index(g_lc_type[eli])
+        e_store(0, 0, 6)
+        g_pos = end2
+        return
+    }
     if op == "=" {
         g_pos = after + 1
         let saved_want = g_want
@@ -8544,6 +8659,9 @@ fn hoistable(i: int, open: int, close: int, var: string) -> bool {
         return false
     }
     for j in i + 2..q {
+        if is_sym_at(j, "[") {
+            return false
+        }
         if g_tk_kind[j] == 1 and g_tk_text[j] != "float" {
             let n = g_tk_text[j]
             if n == var or find_local(n) < 0 or written_in(n, open, close) {
@@ -8924,6 +9042,7 @@ fn begin_function(label: int, no_frame: bool) -> array[int] {
     g_body_from = 0
     g_body_to = len(g_tk_text)
     g_wt_cut = 0
+    g_fwt_cut = 0
     g_lc_n = 0
     g_frame = 8
     g_loop_n = 0
@@ -9115,6 +9234,11 @@ fn weigh_names(params: string) {
             push(skip, pn)
         }
     }
+    float_cut()
+    # floats do not compete for the whole-number registers
+    for fname in g_fl_names {
+        push(skip, fname)
+    }
     for sn in skip {
         let si = wt_index(sn)
         if si >= 0 {
@@ -9134,6 +9258,136 @@ fn weigh_names(params: string) {
         }
     }
     g_wt_cut = top[3]
+}
+
+# Float registers go to the most used float names, not just the first ones
+# made: names that look like floats (given a float number, a float function or
+# another float name) are weighed, and those below the 8th heaviest stay in
+# memory when there are more than 8.
+fn float_cut() {
+    g_fwt_cut = 0
+    g_wt_raw = []
+    for v in g_wt_val {
+        push(g_wt_raw, v)
+    }
+    g_fl_names = []
+    g_fla_names = []
+    for q in 0..len(g_fparam_n) {
+        if g_fparam_t[q] == "float" {
+            push(g_fl_names, g_fparam_n[q])
+        }
+        if g_fparam_t[q] == "array[float]" {
+            push(g_fla_names, g_fparam_n[q])
+        }
+    }
+    let ai = g_body_from
+    while ai <= g_body_to {
+        if g_tk_kind[ai] == 1 and is_sym_at(ai + 1, ":") and tk_at(ai + 2) == "array" and tk_at(ai + 4) == "float" {
+            push(g_fla_names, g_tk_text[ai])
+        }
+        ai += 1
+    }
+    for pass in 0..3 {
+        let i = g_body_from
+        while i <= g_body_to {
+            if g_tk_kind[i] == 1 and kind_at(i + 1) == 5 and (tk_at(i + 1) == "=" or tk_at(i + 1) == ":") and not wt_in(g_fl_names, g_tk_text[i]) and float_rhs(i + 2) {
+                push(g_fl_names, g_tk_text[i])
+            }
+            i += 1
+        }
+    }
+    if len(g_fl_names) <= 8 {
+        return
+    }
+    let top = [0, 0, 0, 0, 0, 0, 0, 0]
+    for n in g_fl_names {
+        let x = wt_raw_of(n)
+        for j in 0..8 {
+            if x > top[j] {
+                let tmp = top[j]
+                top[j] = x
+                x = tmp
+            }
+        }
+    }
+    g_fwt_cut = top[7]
+}
+
+# does the value starting at token j look like a float?
+fn float_rhs(j: int) -> bool {
+    if kind_at(j) == 1 and tk_at(j) == "float" and not is_sym_at(j + 1, "(") {
+        return true
+    }
+    if kind_at(j) == 1 and tk_at(j) == "int" and is_sym_at(j + 1, "(") {
+        return false
+    }
+    let depth = 0
+    let prev_atom = false
+    let i = j
+    while i <= g_body_to {
+        let k = g_tk_kind[i]
+        let t = g_tk_text[i]
+        if k == 6 {
+            return false
+        }
+        if k == 5 {
+            if t == "(" or t == "[" {
+                depth += 1
+            } else if t == ")" or t == "]" {
+                depth -= 1
+                if depth < 0 {
+                    return false
+                }
+            } else if depth == 0 and (t == "{" or t == "}" or t == "=" or is_assign_op(t)) {
+                return false
+            }
+            prev_atom = t == ")" or t == "]"
+        } else if k == 2 {
+            if t != "and" and t != "or" and t != "not" {
+                return false
+            }
+            prev_atom = false
+        } else {
+            if prev_atom and depth == 0 {
+                return false
+            }
+            if k == 7 {
+                return true
+            }
+            if k == 1 {
+                let call = is_sym_at(i + 1, "(")
+                if call and (t == "float" or t == "sqrt" or t == "sin" or t == "cos" or t == "tan" or t == "exp" or t == "log" or t == "pow" or t == "floor" or t == "ceil" or t == "atan" or t == "round") {
+                    return true
+                }
+                if not call and not is_sym_at(i + 1, "[") and not is_sym_at(i + 1, ".") and wt_in(g_fl_names, t) {
+                    return true
+                }
+                if is_sym_at(i + 1, "[") and wt_in(g_fla_names, t) {
+                    return true
+                }
+            }
+            prev_atom = true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn wt_raw_of(name: string) -> int {
+    let n = name
+    if len(n) > 1 and slice(n, len(n) - 1, len(n)) == "'" {
+        n = slice(n, 0, len(n) - 1)
+    }
+    let i = wt_index(n)
+    if i < 0 or i >= len(g_wt_raw) {
+        return 0
+    }
+    return g_wt_raw[i]
+}
+
+# may float local `name` take a register?
+fn float_reg_ok(name: string) -> bool {
+    return g_fwt_cut <= 0 or starts_with_s(name, "#") or wt_raw_of(name) >= g_fwt_cut
 }
 
 # end of the return expression starting at token r
@@ -9571,6 +9825,9 @@ fn promote_params() {
         }
         let off = g_lc_off[p]
         if t == "float" {
+            if not float_reg_ok(name) {
+                continue
+            }
             for x in 0..8 {
                 if ok and g_xreg_owner[x] < 0 {
                     g_xreg_owner[x] = p
@@ -9640,7 +9897,15 @@ fn compile_fn(f: int) {
     g_alt_want = false
     g_alt_fn = f
     fn_body_range(g_pos)
+    g_fparam_n = []
+    g_fparam_t = []
+    if g_fn_pnames[f] != "" {
+        g_fparam_n = split(g_fn_pnames[f], ",")
+        g_fparam_t = split(g_fn_ptypes[f], ",")
+    }
     weigh_names("")
+    g_fparam_n = []
+    g_fparam_t = []
     g_in_top = false
     g_cur_ret = g_fn_ret[f]
     # parameters sit above the return address, last one first
@@ -9951,7 +10216,7 @@ fn use_lines(src: string) -> array[string] {
 
 # the standard library: modules built into slop itself
 fn std_modules() -> array[string] {
-    return ["crypto", "csv", "files", "lists", "math", "matrix", "npu", "random", "strings", "testing", "time", "tls", "http2", "web", "cpu", "ram", "gpu"]
+    return ["crypto", "csv", "files", "lists", "math", "matrix", "npu", "random", "strings", "testing", "time", "tls", "http2", "web", "cpu", "ram", "gpu", "render"]
 }
 
 fn std_source(name: string) -> string {
@@ -10005,6 +10270,9 @@ fn std_source(name: string) -> string {
     }
     if name == "web" {
         return embed("std/web.slop")
+    }
+    if name == "render" {
+        return embed("std/render.slop")
     }
     return ""
 }

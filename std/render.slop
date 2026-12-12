@@ -1,0 +1,2294 @@
+# render: software rendering in plain Slop, no GPU needed
+#   use "render"
+#   c = canvas(320, 240)
+#   clear(c, rgb(20, 20, 30))
+#   draw_mesh(c, mesh_cube(), rotate_y(0.5), camera(v3(0.0, 1.5, 4.0), v3(0.0, 0.0, 0.0), 60.0), rgb(255, 120, 40))
+#   save_bmp(c, "cube.bmp")
+#
+# Colors are whole numbers 0xRRGGBB. Points and directions are Vec3.
+# Matrices are Mat4 (16 floats, row by row). Pictures are Canvas: they hold
+# the colors and a depth buffer, so 3D shapes hide each other correctly.
+
+# ============================================================================
+# colors
+# ============================================================================
+fn rgb(r: int, g: int, b: int) -> int {
+    return (__c8(r) << 16) | (__c8(g) << 8) | __c8(b)
+}
+
+# r, g, b from 0.0 to 1.0
+fn rgbf(r: float, g: float, b: float) -> int {
+    return rgb(int(r * 255.0 + 0.5), int(g * 255.0 + 0.5), int(b * 255.0 + 0.5))
+}
+
+fn red_of(c: int) -> int {
+    return (c >> 16) & 255
+}
+
+fn green_of(c: int) -> int {
+    return (c >> 8) & 255
+}
+
+fn blue_of(c: int) -> int {
+    return c & 255
+}
+
+# a color scaled by k (0.0 = black, 1.0 = the same)
+fn shade(c: int, k: float) -> int {
+    return rgb(int(float((c >> 16) & 255) * k), int(float((c >> 8) & 255) * k), int(float(c & 255) * k))
+}
+
+# t of the way from color a to color b
+fn mix(a: int, b: int, t: float) -> int {
+    let ar = float((a >> 16) & 255)
+    let ag = float((a >> 8) & 255)
+    let ab = float(a & 255)
+    return rgb(int(ar + (float((b >> 16) & 255) - ar) * t + 0.5), int(ag + (float((b >> 8) & 255) - ag) * t + 0.5), int(ab + (float(b & 255) - ab) * t + 0.5))
+}
+
+# hue 0..360, saturation and value 0..1
+fn hsv(h: float, s: float, v: float) -> int {
+    let hh = h - floor(h / 360.0) * 360.0
+    let c = v * s
+    let hp = hh / 60.0
+    let m2 = hp - floor(hp / 2.0) * 2.0
+    let x = c * (1.0 - abs(m2 - 1.0))
+    let m = v - c
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    if hp < 1.0 {
+        r = c
+        g = x
+    } else if hp < 2.0 {
+        r = x
+        g = c
+    } else if hp < 3.0 {
+        g = c
+        b = x
+    } else if hp < 4.0 {
+        g = x
+        b = c
+    } else if hp < 5.0 {
+        r = x
+        b = c
+    } else {
+        r = c
+        b = x
+    }
+    return rgbf(r + m, g + m, b + m)
+}
+
+fn __c8(v: int) -> int {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+BLACK = 0
+WHITE = 16777215
+RED = 16711680
+GREEN = 65280
+BLUE = 255
+YELLOW = 16776960
+CYAN = 65535
+MAGENTA = 16711935
+GRAY = 8421504
+
+# ============================================================================
+# vectors
+# ============================================================================
+struct Vec3 {
+    x: float,
+    y: float,
+    z: float
+}
+
+fn v3(x: float, y: float, z: float) -> Vec3 {
+    return Vec3(x, y, z)
+}
+
+fn vadd(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn vsub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn vscale(a: Vec3, k: float) -> Vec3 {
+    return Vec3(a.x * k, a.y * k, a.z * k)
+}
+
+# each part times the matching part
+fn vmul(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+fn dot(a: Vec3, b: Vec3) -> float {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn vlen(a: Vec3) -> float {
+    return sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+# the same direction, length 1 (a zero vector stays zero)
+fn normalize(a: Vec3) -> Vec3 {
+    let l = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+    if l == 0.0 {
+        return a
+    }
+    return Vec3(a.x / l, a.y / l, a.z / l)
+}
+
+fn vlerp(a: Vec3, b: Vec3, t: float) -> Vec3 {
+    return Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+# d bounced off a surface with normal n (n has length 1)
+fn reflect(d: Vec3, n: Vec3) -> Vec3 {
+    let k = 2.0 * (d.x * n.x + d.y * n.y + d.z * n.z)
+    return Vec3(d.x - n.x * k, d.y - n.y * k, d.z - n.z * k)
+}
+
+fn vstr(a: Vec3) -> string {
+    return "(" + str(a.x) + ", " + str(a.y) + ", " + str(a.z) + ")"
+}
+
+# ============================================================================
+# 4x4 matrices, row by row; points are columns (p' = M p)
+# ============================================================================
+struct Mat4 {
+    m: array[float]
+}
+
+fn mat4(a: array[float]) -> Mat4 {
+    if len(a) != 16 {
+        eprint("mat4 needs 16 numbers")
+        exit(1)
+    }
+    return Mat4(a)
+}
+
+fn identity() -> Mat4 {
+    return Mat4([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+fn translate(x: float, y: float, z: float) -> Mat4 {
+    return Mat4([1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z, 0.0, 0.0, 0.0, 1.0])
+}
+
+fn scale3(x: float, y: float, z: float) -> Mat4 {
+    return Mat4([x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+# turns by angle a (radians) around the x, y or z axis
+fn rotate_x(a: float) -> Mat4 {
+    let c = cos(a)
+    let s = sin(a)
+    return Mat4([1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+fn rotate_y(a: float) -> Mat4 {
+    let c = cos(a)
+    let s = sin(a)
+    return Mat4([c, 0.0, s, 0.0, 0.0, 1.0, 0.0, 0.0, -s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+fn rotate_z(a: float) -> Mat4 {
+    let c = cos(a)
+    let s = sin(a)
+    return Mat4([c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+# a times b: b happens first, then a
+fn mat_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let x = a.m
+    let y = b.m
+    let out: array[float] = []
+    for r in 0..4 {
+        for c in 0..4 {
+            push(out, x[r * 4] * y[c] + x[r * 4 + 1] * y[4 + c] + x[r * 4 + 2] * y[8 + c] + x[r * 4 + 3] * y[12 + c])
+        }
+    }
+    return Mat4(out)
+}
+
+# a point moved by m (with the divide by w)
+fn transform(m: Mat4, p: Vec3) -> Vec3 {
+    let a = m.m
+    let x = a[0] * p.x + a[1] * p.y + a[2] * p.z + a[3]
+    let y = a[4] * p.x + a[5] * p.y + a[6] * p.z + a[7]
+    let z = a[8] * p.x + a[9] * p.y + a[10] * p.z + a[11]
+    let w = a[12] * p.x + a[13] * p.y + a[14] * p.z + a[15]
+    if w != 1.0 and w != 0.0 {
+        return Vec3(x / w, y / w, z / w)
+    }
+    return Vec3(x, y, z)
+}
+
+# a direction turned by m (no moving)
+fn transform_dir(m: Mat4, d: Vec3) -> Vec3 {
+    let a = m.m
+    return Vec3(a[0] * d.x + a[1] * d.y + a[2] * d.z, a[4] * d.x + a[5] * d.y + a[6] * d.z, a[8] * d.x + a[9] * d.y + a[10] * d.z)
+}
+
+fn transpose(m: Mat4) -> Mat4 {
+    let a = m.m
+    let out: array[float] = []
+    for r in 0..4 {
+        for c in 0..4 {
+            push(out, a[c * 4 + r])
+        }
+    }
+    return Mat4(out)
+}
+
+# the matrix that undoes m (m must be invertible)
+fn inverse(m: Mat4) -> Mat4 {
+    let a = m.m
+    let inv: array[float] = []
+    for i in 0..16 {
+        push(inv, 0.0)
+    }
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10]
+    inv[4] = 0.0 - a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10]
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9]
+    inv[12] = 0.0 - a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9]
+    inv[1] = 0.0 - a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10]
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10]
+    inv[9] = 0.0 - a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9]
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9]
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6]
+    inv[6] = 0.0 - a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6]
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5]
+    inv[14] = 0.0 - a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5]
+    inv[3] = 0.0 - a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6]
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6]
+    inv[11] = 0.0 - a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5]
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5]
+    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12]
+    if det == 0.0 {
+        return identity()
+    }
+    for i in 0..16 {
+        inv[i] = inv[i] / det
+    }
+    return Mat4(inv)
+}
+
+# a camera at eye looking at target, y up
+fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = normalize(vsub(target, eye))
+    let s = normalize(cross(f, up))
+    let u = cross(s, f)
+    return Mat4([s.x, s.y, s.z, 0.0 - dot(s, eye), u.x, u.y, u.z, 0.0 - dot(u, eye), 0.0 - f.x, 0.0 - f.y, 0.0 - f.z, dot(f, eye), 0.0, 0.0, 0.0, 1.0])
+}
+
+# fov_deg: how wide the view is from top to bottom, in degrees
+fn perspective(fov_deg: float, aspect: float, near: float, far: float) -> Mat4 {
+    let f = 1.0 / tan(fov_deg * 3.141592653589793 / 360.0)
+    return Mat4([f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, (far + near) / (near - far), 2.0 * far * near / (near - far), 0.0, 0.0, -1.0, 0.0])
+}
+
+# ============================================================================
+# pictures
+# ============================================================================
+struct Canvas {
+    w: int,
+    h: int,
+    px: array[int],
+    depth: array[float]
+}
+
+fn canvas(w: int, h: int) -> Canvas {
+    let px: array[int] = []
+    let depth: array[float] = []
+    for i in 0..w * h {
+        push(px, 0)
+        push(depth, 0.0)
+    }
+    return Canvas(w, h, px, depth)
+}
+
+# fill with one color and forget all depth
+fn clear(c: Canvas, color: int) {
+    let n = len(c.px)
+    if n < 65536 {
+        __clear_part(c, color, 0, n)
+        return
+    }
+    let parts = (n + 32767) / 32768
+    parallel for k in 0..parts {
+        __clear_part(c, color, k * 32768, min_i(k * 32768 + 32768, n))
+    }
+}
+
+fn __clear_part(c: Canvas, color: int, from: int, to: int) {
+    let px = c.px
+    let depth = c.depth
+    for i in from..to {
+        px[i] = color
+        depth[i] = 0.0
+    }
+}
+
+# forget depth only (the colors stay)
+fn clear_depth(c: Canvas) {
+    let depth = c.depth
+    for i in 0..len(depth) {
+        depth[i] = 0.0
+    }
+}
+
+# top color to bottom color
+fn gradient(c: Canvas, top: int, bottom: int) {
+    let px = c.px
+    let w = c.w
+    for y in 0..c.h {
+        let col = mix(top, bottom, float(y) / float(max_i(c.h - 1, 1)))
+        for x in 0..w {
+            px[y * w + x] = col
+        }
+    }
+    clear_depth(c)
+}
+
+fn set_pixel(c: Canvas, x: int, y: int, color: int) {
+    if x >= 0 and y >= 0 and x < c.w and y < c.h {
+        c.px[y * c.w + x] = color
+    }
+}
+
+fn get_pixel(c: Canvas, x: int, y: int) -> int {
+    if x >= 0 and y >= 0 and x < c.w and y < c.h {
+        return c.px[y * c.w + x]
+    }
+    return 0
+}
+
+# color drawn over what is there; alpha 0.0 (none) to 1.0 (all)
+fn blend_pixel(c: Canvas, x: int, y: int, color: int, alpha: float) {
+    if x >= 0 and y >= 0 and x < c.w and y < c.h {
+        let i = y * c.w + x
+        c.px[i] = mix(c.px[i], color, alpha)
+    }
+}
+
+fn min_i(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max_i(a: int, b: int) -> int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn __min3(a: float, b: float, c: float) -> float {
+    let m = a
+    if b < m {
+        m = b
+    }
+    if c < m {
+        m = c
+    }
+    return m
+}
+
+fn __max3(a: float, b: float, c: float) -> float {
+    let m = a
+    if b > m {
+        m = b
+    }
+    if c > m {
+        m = c
+    }
+    return m
+}
+
+# ============================================================================
+# 2D drawing
+# ============================================================================
+fn line(c: Canvas, x0: int, y0: int, x1: int, y1: int, color: int) {
+    let dx = abs(x1 - x0)
+    let dy = 0 - abs(y1 - y0)
+    let sx = 1
+    if x0 > x1 {
+        sx = -1
+    }
+    let sy = 1
+    if y0 > y1 {
+        sy = -1
+    }
+    let e = dx + dy
+    let x = x0
+    let y = y0
+    let w = c.w
+    let h = c.h
+    let px = c.px
+    while true {
+        if x >= 0 and y >= 0 and x < w and y < h {
+            px[y * w + x] = color
+        }
+        if x == x1 and y == y1 {
+            break
+        }
+        let e2 = 2 * e
+        if e2 >= dy {
+            e += dy
+            x += sx
+        }
+        if e2 <= dx {
+            e += dx
+            y += sy
+        }
+    }
+}
+
+# a smooth line (anti-aliased), with float end points
+fn line_smooth(c: Canvas, x0: float, y0: float, x1: float, y1: float, color: int) {
+    let steep = abs(y1 - y0) > abs(x1 - x0)
+    let ax = x0
+    let ay = y0
+    let bx = x1
+    let by = y1
+    if steep {
+        ax = y0
+        ay = x0
+        bx = y1
+        by = x1
+    }
+    if ax > bx {
+        let t = ax
+        ax = bx
+        bx = t
+        t = ay
+        ay = by
+        by = t
+    }
+    let dx = bx - ax
+    let grad = 1.0
+    if dx != 0.0 {
+        grad = (by - ay) / dx
+    }
+    let xs = int(floor(ax + 0.5))
+    let xe = int(floor(bx + 0.5))
+    let yy = ay + grad * (float(xs) - ax)
+    for x in xs..xe + 1 {
+        let fy = floor(yy)
+        let f = yy - fy
+        let iy = int(fy)
+        if steep {
+            blend_pixel(c, iy, x, color, 1.0 - f)
+            blend_pixel(c, iy + 1, x, color, f)
+        } else {
+            blend_pixel(c, x, iy, color, 1.0 - f)
+            blend_pixel(c, x, iy + 1, color, f)
+        }
+        yy = yy + grad
+    }
+}
+
+fn fill_rect(c: Canvas, x: int, y: int, w: int, h: int, color: int) {
+    let x0 = max_i(x, 0)
+    let y0 = max_i(y, 0)
+    let x1 = min_i(x + w, c.w)
+    let y1 = min_i(y + h, c.h)
+    let px = c.px
+    let cw = c.w
+    for yy in y0..y1 {
+        let row = yy * cw
+        for xx in x0..x1 {
+            px[row + xx] = color
+        }
+    }
+}
+
+fn rect(c: Canvas, x: int, y: int, w: int, h: int, color: int) {
+    line(c, x, y, x + w - 1, y, color)
+    line(c, x, y + h - 1, x + w - 1, y + h - 1, color)
+    line(c, x, y, x, y + h - 1, color)
+    line(c, x + w - 1, y, x + w - 1, y + h - 1, color)
+}
+
+fn circle(c: Canvas, cx: int, cy: int, r: int, color: int) {
+    let x = r
+    let y = 0
+    let e = 1 - r
+    while x >= y {
+        set_pixel(c, cx + x, cy + y, color)
+        set_pixel(c, cx + y, cy + x, color)
+        set_pixel(c, cx - y, cy + x, color)
+        set_pixel(c, cx - x, cy + y, color)
+        set_pixel(c, cx - x, cy - y, color)
+        set_pixel(c, cx - y, cy - x, color)
+        set_pixel(c, cx + y, cy - x, color)
+        set_pixel(c, cx + x, cy - y, color)
+        y += 1
+        if e < 0 {
+            e += 2 * y + 1
+        } else {
+            x -= 1
+            e += 2 * (y - x) + 1
+        }
+    }
+}
+
+fn fill_circle(c: Canvas, cx: int, cy: int, r: int, color: int) {
+    for dy in 0 - r..r + 1 {
+        let half = int(sqrt(float(r * r - dy * dy)) + 0.5)
+        fill_rect(c, cx - half, cy + dy, 2 * half + 1, 1, color)
+    }
+}
+
+# a flat 2D triangle (no depth)
+fn fill_triangle(c: Canvas, x0: float, y0: float, x1: float, y1: float, x2: float, y2: float, color: int) {
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if area == 0.0 {
+        return
+    }
+    let bx0 = max_i(int(floor(__min3(x0, x1, x2))), 0)
+    let by0 = max_i(int(floor(__min3(y0, y1, y2))), 0)
+    let bx1 = min_i(int(ceil(__max3(x0, x1, x2))), c.w - 1)
+    let by1 = min_i(int(ceil(__max3(y0, y1, y2))), c.h - 1)
+    let sgn = 1.0
+    if area < 0.0 {
+        sgn = -1.0
+    }
+    let px = c.px
+    let w = c.w
+    for y in by0..by1 + 1 {
+        let py = float(y) + 0.5
+        for x in bx0..bx1 + 1 {
+            let pxf = float(x) + 0.5
+            let e0 = ((x2 - x1) * (py - y1) - (y2 - y1) * (pxf - x1)) * sgn
+            let e1 = ((x0 - x2) * (py - y2) - (y0 - y2) * (pxf - x2)) * sgn
+            let e2 = ((x1 - x0) * (py - y0) - (y1 - y0) * (pxf - x0)) * sgn
+            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
+                px[y * w + x] = color
+            }
+        }
+    }
+}
+
+# ============================================================================
+# text: a small 5x7 font (letters, digits and some signs), drawn k times bigger
+# ============================================================================
+__font_chars = " !\"#%'()*+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_"
+__font_rows = [0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 0, 4, 10, 10, 0, 0, 0, 0, 0, 10, 31, 10, 10, 31, 10, 0, 25, 25, 2, 4, 8, 19, 19, 4, 4, 0, 0, 0, 0, 0, 2, 4, 8, 8, 8, 4, 2, 8, 4, 2, 2, 2, 4, 8, 0, 21, 14, 31, 14, 21, 0, 0, 4, 4, 31, 4, 4, 0, 0, 0, 0, 0, 12, 4, 8, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 12, 12, 1, 1, 2, 4, 8, 16, 16, 14, 17, 19, 21, 25, 17, 14, 4, 12, 4, 4, 4, 4, 14, 14, 17, 1, 2, 4, 8, 31, 31, 2, 4, 2, 1, 17, 14, 2, 6, 10, 18, 31, 2, 2, 31, 16, 30, 1, 1, 17, 14, 6, 8, 16, 30, 17, 17, 14, 31, 1, 2, 4, 8, 8, 8, 14, 17, 17, 14, 17, 17, 14, 14, 17, 17, 15, 1, 2, 12, 0, 12, 12, 0, 12, 12, 0, 0, 12, 12, 0, 12, 4, 8, 2, 4, 8, 16, 8, 4, 2, 0, 0, 31, 0, 31, 0, 0, 8, 4, 2, 1, 2, 4, 8, 14, 17, 1, 2, 4, 0, 4, 14, 17, 17, 31, 17, 17, 17, 30, 17, 17, 30, 17, 17, 30, 14, 17, 16, 16, 16, 17, 14, 28, 18, 17, 17, 17, 18, 28, 31, 16, 16, 30, 16, 16, 31, 31, 16, 16, 30, 16, 16, 16, 14, 17, 16, 23, 17, 17, 15, 17, 17, 17, 31, 17, 17, 17, 14, 4, 4, 4, 4, 4, 14, 7, 2, 2, 2, 2, 18, 12, 17, 18, 20, 24, 20, 18, 17, 16, 16, 16, 16, 16, 16, 31, 17, 27, 21, 21, 17, 17, 17, 17, 17, 25, 21, 19, 17, 17, 14, 17, 17, 17, 17, 17, 14, 30, 17, 17, 30, 16, 16, 16, 14, 17, 17, 17, 21, 18, 13, 30, 17, 17, 30, 20, 18, 17, 15, 16, 16, 14, 1, 1, 30, 31, 4, 4, 4, 4, 4, 4, 17, 17, 17, 17, 17, 17, 14, 17, 17, 17, 17, 17, 10, 4, 17, 17, 17, 21, 21, 21, 10, 17, 17, 10, 4, 10, 17, 17, 17, 17, 10, 4, 4, 4, 4, 31, 1, 2, 4, 8, 16, 31, 14, 8, 8, 8, 8, 8, 14, 14, 2, 2, 2, 2, 2, 14, 0, 0, 0, 0, 0, 0, 31]
+
+# draws text with its top left at x, y; k is the size (1 = 5x7 pixels a letter)
+fn text(c: Canvas, x: int, y: int, s: string, color: int, k: int) {
+    let cx = x
+    let u = upper(s)
+    for i in 0..len(u) {
+        let ch = char_at(u, i)
+        let at = find(__font_chars, ch)
+        if at >= 0 {
+            for row in 0..7 {
+                let bits = __font_rows[at * 7 + row]
+                for col in 0..5 {
+                    if (bits >> (4 - col)) & 1 == 1 {
+                        fill_rect(c, cx + col * k, y + row * k, k, k, color)
+                    }
+                }
+            }
+        }
+        cx += 6 * k
+    }
+}
+
+# how wide text is, in pixels
+fn text_width(s: string, k: int) -> int {
+    return len(s) * 6 * k
+}
+
+# ============================================================================
+# meshes: triangles that share corner points
+# ============================================================================
+# pos: x, y, z for each corner; nrm: its normal; uv: its texture spot;
+# col: its color; tri: three corner numbers for each triangle (counter-clockwise
+# seen from outside)
+struct Mesh {
+    pos: array[float],
+    nrm: array[float],
+    uv: array[float],
+    col: array[int],
+    tri: array[int]
+}
+
+fn mesh() -> Mesh {
+    let p: array[float] = []
+    let n: array[float] = []
+    let u: array[float] = []
+    let c: array[int] = []
+    let t: array[int] = []
+    return Mesh(p, n, u, c, t)
+}
+
+# the mesh with one more corner (its number is vertex_count(m) before):
+#   m = add_vertex(m, v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), 0.5, 0.0, RED)
+fn add_vertex(m: Mesh, p: Vec3, n: Vec3, u: float, v: float, color: int) -> Mesh {
+    push(m.pos, p.x)
+    push(m.pos, p.y)
+    push(m.pos, p.z)
+    push(m.nrm, n.x)
+    push(m.nrm, n.y)
+    push(m.nrm, n.z)
+    push(m.uv, u)
+    push(m.uv, v)
+    push(m.col, color)
+    return m
+}
+
+# the mesh with one more triangle: m = add_triangle(m, 0, 1, 2)
+fn add_triangle(m: Mesh, a: int, b: int, c: int) -> Mesh {
+    push(m.tri, a)
+    push(m.tri, b)
+    push(m.tri, c)
+    return m
+}
+
+fn vertex_count(m: Mesh) -> int {
+    return len(m.col)
+}
+
+fn triangle_count(m: Mesh) -> int {
+    return len(m.tri) / 3
+}
+
+fn vertex_at(m: Mesh, i: int) -> Vec3 {
+    return Vec3(m.pos[i * 3], m.pos[i * 3 + 1], m.pos[i * 3 + 2])
+}
+
+# every corner gets the same color
+fn paint(m: Mesh, color: int) {
+    let col = m.col
+    for i in 0..len(col) {
+        col[i] = color
+    }
+}
+
+# normals worked out from the triangles (smooth: shared corners average)
+fn compute_normals(m: Mesh) {
+    let n = m.nrm
+    let p = m.pos
+    let t = m.tri
+    for i in 0..len(n) {
+        n[i] = 0.0
+    }
+    let k = 0
+    while k < len(t) {
+        let a = t[k] * 3
+        let b = t[k + 1] * 3
+        let c = t[k + 2] * 3
+        let ux = p[b] - p[a]
+        let uy = p[b + 1] - p[a + 1]
+        let uz = p[b + 2] - p[a + 2]
+        let vx = p[c] - p[a]
+        let vy = p[c + 1] - p[a + 1]
+        let vz = p[c + 2] - p[a + 2]
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        for j in 0..3 {
+            let q = a
+            if j == 1 {
+                q = b
+            }
+            if j == 2 {
+                q = c
+            }
+            n[q] = n[q] + nx
+            n[q + 1] = n[q + 1] + ny
+            n[q + 2] = n[q + 2] + nz
+        }
+        k += 3
+    }
+    let i = 0
+    while i < len(n) {
+        let l = sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2])
+        if l > 0.0 {
+            n[i] = n[i] / l
+            n[i + 1] = n[i + 1] / l
+            n[i + 2] = n[i + 2] / l
+        }
+        i += 3
+    }
+}
+
+# a mesh from your own lists: pos holds x, y, z for each corner and tri three
+# corner numbers for each triangle. Normals are worked out; colors are white.
+fn mesh_from(pos: array[float], tri: array[int]) -> Mesh {
+    let n: array[float] = []
+    let u: array[float] = []
+    let c: array[int] = []
+    for i in 0..len(pos) / 3 {
+        push(n, 0.0)
+        push(n, 0.0)
+        push(n, 0.0)
+        push(u, 0.0)
+        push(u, 0.0)
+        push(c, WHITE)
+    }
+    let m = Mesh(pos, n, u, c, tri)
+    compute_normals(m)
+    return m
+}
+
+# six flat faces; q holds 4 corners (12 numbers) and a normal for each face
+fn __boxy(q: array[float], faces: int) -> Mesh {
+    let p: array[float] = []
+    let n: array[float] = []
+    let u: array[float] = []
+    let c: array[int] = []
+    let t: array[int] = []
+    let us = [0.0, 1.0, 1.0, 0.0]
+    let vs = [1.0, 1.0, 0.0, 0.0]
+    for f in 0..faces {
+        let o = f * 15
+        let base = len(c)
+        for k in 0..4 {
+            push(p, q[o + k * 3])
+            push(p, q[o + k * 3 + 1])
+            push(p, q[o + k * 3 + 2])
+            push(n, q[o + 12])
+            push(n, q[o + 13])
+            push(n, q[o + 14])
+            push(u, us[k])
+            push(u, vs[k])
+            push(c, 16777215)
+        }
+        push(t, base)
+        push(t, base + 1)
+        push(t, base + 2)
+        push(t, base)
+        push(t, base + 2)
+        push(t, base + 3)
+    }
+    return Mesh(p, n, u, c, t)
+}
+
+# a cube from -1 to 1 on each axis, flat faces
+fn mesh_cube() -> Mesh {
+    let q = [-1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 0.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 0.0, -1.0, 0.0]
+    return __boxy(q, 6)
+}
+
+# a flat square of side `size` on the ground (y = 0), facing up
+fn mesh_plane(size: float) -> Mesh {
+    let h = size / 2.0
+    let q = [0.0 - h, 0.0, h, h, 0.0, h, h, 0.0, 0.0 - h, 0.0 - h, 0.0, 0.0 - h, 0.0, 1.0, 0.0]
+    return __boxy(q, 1)
+}
+
+# a grid of (rows + 1) x (cols + 1) corners into triangles
+fn __grid(rows: int, cols: int, skip_first: bool, skip_last: bool) -> array[int] {
+    let t: array[int] = []
+    let row = cols + 1
+    for r in 0..rows {
+        for s in 0..cols {
+            let a = r * row + s
+            let b = a + row
+            if not (skip_first and r == 0) {
+                push(t, a)
+                push(t, b)
+                push(t, a + 1)
+            }
+            if not (skip_last and r == rows - 1) {
+                push(t, a + 1)
+                push(t, b)
+                push(t, b + 1)
+            }
+        }
+    }
+    return t
+}
+
+# a ball of radius 1; more rings and segments make it rounder
+fn mesh_sphere(rings: int, segments: int) -> Mesh {
+    let p: array[float] = []
+    let u: array[float] = []
+    let c: array[int] = []
+    let pi = 3.141592653589793
+    for r in 0..rings + 1 {
+        let v = float(r) / float(rings)
+        let th = v * pi
+        for s in 0..segments + 1 {
+            let uu = float(s) / float(segments)
+            let ph = uu * 2.0 * pi
+            push(p, sin(th) * cos(ph))
+            push(p, cos(th))
+            push(p, 0.0 - sin(th) * sin(ph))
+            push(u, uu)
+            push(u, v)
+            push(c, WHITE)
+        }
+    }
+    let n: array[float] = []
+    for x in p {
+        push(n, x)
+    }
+    return Mesh(p, n, u, c, __grid(rings, segments, true, true))
+}
+
+# a ring: big radius r1 around the y axis, tube radius r2
+fn mesh_torus(r1: float, r2: float, rings: int, segments: int) -> Mesh {
+    let p: array[float] = []
+    let n: array[float] = []
+    let u: array[float] = []
+    let c: array[int] = []
+    let pi2 = 6.283185307179586
+    for i in 0..rings + 1 {
+        let uu = float(i) / float(rings)
+        let a = uu * pi2
+        for j in 0..segments + 1 {
+            let v = float(j) / float(segments)
+            let b = v * pi2
+            push(n, cos(b) * cos(a))
+            push(n, sin(b))
+            push(n, 0.0 - cos(b) * sin(a))
+            push(p, (r1 + r2 * cos(b)) * cos(a))
+            push(p, r2 * sin(b))
+            push(p, 0.0 - (r1 + r2 * cos(b)) * sin(a))
+            push(u, uu)
+            push(u, v)
+            push(c, WHITE)
+        }
+    }
+    return Mesh(p, n, u, c, __grid(rings, segments, false, false))
+}
+
+# a mesh from the text of a Wavefront .obj file (v, vt, vn and f lines;
+# faces with more than 3 corners are cut into triangles)
+fn parse_obj(src: string) -> Mesh {
+    let mp: array[float] = []
+    let mn: array[float] = []
+    let mu: array[float] = []
+    let mc: array[int] = []
+    let mt: array[int] = []
+    let ps: array[float] = []
+    let ts: array[float] = []
+    let ns: array[float] = []
+    let any_n = false
+    for raw in split(src, "\n") {
+        let ln = trim(raw)
+        if starts_with(ln, "v ") or starts_with(ln, "vt ") or starts_with(ln, "vn ") or starts_with(ln, "f ") {
+            let parts: array[string] = []
+            for w in split(ln, " ") {
+                if w != "" {
+                    push(parts, w)
+                }
+            }
+            let kind = parts[0]
+            if kind == "v" {
+                for q in 1..4 {
+                    push(ps, __num(parts, q))
+                }
+            } else if kind == "vt" {
+                push(ts, __num(parts, 1))
+                push(ts, __num(parts, 2))
+            } else if kind == "vn" {
+                for q in 1..4 {
+                    push(ns, __num(parts, q))
+                }
+            } else {
+                let first = len(mc)
+                for q in 1..len(parts) {
+                    let f = split(parts[q], "/")
+                    let pi = __obj_index(f[0], len(ps) / 3)
+                    push(mp, ps[pi * 3])
+                    push(mp, ps[pi * 3 + 1])
+                    push(mp, ps[pi * 3 + 2])
+                    let uu = 0.0
+                    let vv = 0.0
+                    if len(f) > 1 and f[1] != "" {
+                        let ti = __obj_index(f[1], len(ts) / 2)
+                        uu = ts[ti * 2]
+                        vv = 1.0 - ts[ti * 2 + 1]
+                    }
+                    push(mu, uu)
+                    push(mu, vv)
+                    if len(f) > 2 and f[2] != "" {
+                        let ni = __obj_index(f[2], len(ns) / 3)
+                        push(mn, ns[ni * 3])
+                        push(mn, ns[ni * 3 + 1])
+                        push(mn, ns[ni * 3 + 2])
+                        any_n = true
+                    } else {
+                        push(mn, 0.0)
+                        push(mn, 0.0)
+                        push(mn, 0.0)
+                    }
+                    push(mc, WHITE)
+                }
+                for q in first + 1..len(mc) - 1 {
+                    push(mt, first)
+                    push(mt, q)
+                    push(mt, q + 1)
+                }
+            }
+        }
+    }
+    let m = Mesh(mp, mn, mu, mc, mt)
+    if not any_n {
+        compute_normals(m)
+    }
+    return m
+}
+
+fn load_obj(path: string) -> Mesh {
+    return parse_obj(read_file(path))
+}
+
+fn __num(parts: array[string], q: int) -> float {
+    if q >= len(parts) {
+        return 0.0
+    }
+    return to_float(parts[q])
+}
+
+fn __obj_index(s: string, count: int) -> int {
+    let i = to_int(s)
+    if i < 0 {
+        return count + i
+    }
+    return i - 1
+}
+
+# ============================================================================
+# cameras and lights
+# ============================================================================
+struct Camera {
+    eye: Vec3,
+    target: Vec3,
+    fov: float,
+    near: float,
+    far: float
+}
+
+# a camera at eye looking at target; fov is the view height in degrees
+fn camera(eye: Vec3, target: Vec3, fov: float) -> Camera {
+    return Camera(eye, target, fov, 0.1, 1000.0)
+}
+
+fn view_matrix(cam: Camera) -> Mat4 {
+    return look_at(cam.eye, cam.target, v3(0.0, 1.0, 0.0))
+}
+
+fn projection_matrix(cam: Camera, c: Canvas) -> Mat4 {
+    return perspective(cam.fov, float(c.w) / float(c.h), cam.near, cam.far)
+}
+
+# dir points from the light toward the scene
+struct Light {
+    dir: Vec3,
+    color: int,
+    ambient: float,
+    specular: float,
+    shininess: float
+}
+
+# a sun-like light shining along dir
+fn light(dir: Vec3) -> Light {
+    return Light(normalize(dir), WHITE, 0.2, 0.0, 32.0)
+}
+
+# the same light with shiny highlights (strength 0..1, sharpness like 32)
+fn shiny(l: Light, strength: float, sharpness: float) -> Light {
+    return Light(l.dir, l.color, l.ambient, strength, sharpness)
+}
+
+__default_light = Light(Vec3(-0.4, -0.8, -0.45), WHITE, 0.2, 0.0, 32.0)
+
+# ============================================================================
+# 3D drawing
+# ============================================================================
+# how triangles are drawn
+SOLID = 0
+WIREFRAME = 1
+FLAT = 2
+
+struct Style {
+    mode: int,
+    tex: array[int],
+    tex_w: int,
+    tex_h: int,
+    cull: bool,
+    lit: bool,
+    fog: int,
+    fog_near: float,
+    fog_far: float
+}
+
+fn style() -> Style {
+    let none: array[int] = []
+    return Style(SOLID, none, 0, 0, true, true, -1, 0.0, 0.0)
+}
+
+fn wireframe() -> Style {
+    let s = style()
+    s.mode = WIREFRAME
+    return s
+}
+
+# lit per triangle, no smoothing
+fn flat() -> Style {
+    let s = style()
+    s.mode = FLAT
+    return s
+}
+
+# the picture t wrapped onto the mesh by its uv spots
+fn textured(t: Canvas) -> Style {
+    let s = style()
+    s.tex = t.px
+    s.tex_w = t.w
+    s.tex_h = t.h
+    return s
+}
+
+# far things fade into color between near and far (distance from the camera)
+fn with_fog(s: Style, color: int, near: float, far: float) -> Style {
+    s.fog = color
+    s.fog_near = near
+    s.fog_far = far
+    return s
+}
+
+# both sides of each triangle are drawn
+fn two_sided(s: Style) -> Style {
+    s.cull = false
+    return s
+}
+
+# colors used as they are, no light
+fn unlit(s: Style) -> Style {
+    s.lit = false
+    return s
+}
+
+# a mesh in one color, smooth light, hidden parts hidden
+fn draw_mesh(c: Canvas, m: Mesh, model: Mat4, cam: Camera, color: int) {
+    draw(c, m, model, cam, __default_light, style(), color)
+}
+
+# the whole pipeline: move, light, cut at the near plane, project, fill.
+# color tints the mesh's own corner colors (WHITE keeps them).
+fn draw(c: Canvas, m: Mesh, model: Mat4, cam: Camera, l: Light, s: Style, color: int) {
+    let mv = mat_mul(view_matrix(cam), model)
+    let proj = projection_matrix(cam, c)
+    let a = mv.m
+    let nm = transpose(inverse(mv)).m
+    let pr = proj.m
+    let nv = vertex_count(m)
+    let pos = m.pos
+    let nrm = m.nrm
+    let uvs = m.uv
+    let cols = m.col
+    # light direction in camera space, pointing at the light
+    let vm = view_matrix(cam).m
+    let ldx = 0.0 - (vm[0] * l.dir.x + vm[1] * l.dir.y + vm[2] * l.dir.z)
+    let ldy = 0.0 - (vm[4] * l.dir.x + vm[5] * l.dir.y + vm[6] * l.dir.z)
+    let ldz = 0.0 - (vm[8] * l.dir.x + vm[9] * l.dir.y + vm[10] * l.dir.z)
+    let tr = float((color >> 16) & 255) / 255.0
+    let tg = float((color >> 8) & 255) / 255.0
+    let tb = float(color & 255) / 255.0
+    let lr = float((l.color >> 16) & 255) / 255.0
+    let lg = float((l.color >> 8) & 255) / 255.0
+    let lb = float(l.color & 255) / 255.0
+    # every corner in camera space, with its lit color, then projected once:
+    # sv holds screen x, y, 1/w, then r, g, b, u, v and the distance (for
+    # fog), all over w. Triangles fully in front of the near plane use these
+    # straight away.
+    let tri = m.tri
+    let near = 0.0 - cam.near
+    let fw = float(c.w)
+    let fh = float(c.h)
+    let vx: array[float] = []
+    let vy: array[float] = []
+    let vz: array[float] = []
+    let cr: array[float] = []
+    let cg: array[float] = []
+    let cb: array[float] = []
+    let sv: array[float] = []
+    for i in 0..nv {
+        push(vx, 0.0)
+        push(vy, 0.0)
+        push(vz, 0.0)
+        push(cr, 0.0)
+        push(cg, 0.0)
+        push(cb, 0.0)
+        for z in 0..9 {
+            push(sv, 0.0)
+        }
+    }
+    let lit = 0.0
+    if s.lit and s.mode != FLAT {
+        lit = 1.0
+    }
+    let twof = 0.0
+    if not s.cull {
+        twof = 1.0
+    }
+    let pp = [ldx, ldy, ldz, tr, tg, tb, lr, lg, lb, near, fw, fh, lit, twof]
+    let blocks = (nv + 1023) / 1024
+    if nv >= 4096 {
+        parallel for bk in 0..blocks {
+            __vstage(bk * 1024, min_i(bk * 1024 + 1024, nv), a, nm, pr, pos, nrm, uvs, cols, vx, vy, vz, cr, cg, cb, sv, pp, l)
+        }
+    } else {
+        __vstage(0, nv, a, nm, pr, pos, nrm, uvs, cols, vx, vy, vz, cr, cg, cb, sv, pp, l)
+    }
+    # a triangle cut by the near plane has up to 4 corners: 9 numbers each
+    # (x, y, z, r, g, b, u, v, spare)
+    let poly: array[float] = []
+    let clipped: array[float] = []
+    let scr: array[float] = []
+    for q in 0..36 {
+        push(poly, 0.0)
+        push(clipped, 0.0)
+        push(scr, 0.0)
+    }
+    let flat_lit = s.mode == FLAT and s.lit
+    let cull = s.cull and s.mode != WIREFRAME
+    # triangles to fill: 4 numbers each (0 = corners in sv, 1 = in ex; then
+    # the three corner offsets)
+    let items: array[int] = []
+    let ex: array[float] = []
+    let two = not s.cull
+    let k = 0
+    let nt = len(tri)
+    while k < nt {
+        let i0 = tri[k]
+        let i1 = tri[k + 1]
+        let i2 = tri[k + 2]
+        k += 3
+        let in0 = vz[i0] <= near
+        let in1 = vz[i1] <= near
+        let in2 = vz[i2] <= near
+        if not in0 and not in1 and not in2 {
+            continue
+        }
+        if in0 and in1 and in2 and not flat_lit {
+            let a9 = i0 * 9
+            let b9 = i1 * 9
+            let c9 = i2 * 9
+            if cull {
+                # facing away: skip before any more work
+                let ax = sv[a9]
+                let ay = sv[a9 + 1]
+                if (sv[b9] - ax) * (sv[c9 + 1] - ay) - (sv[c9] - ax) * (sv[b9 + 1] - ay) >= 0.0 {
+                    continue
+                }
+            }
+            push(items, 0)
+            push(items, a9)
+            push(items, b9)
+            push(items, c9)
+            continue
+        }
+        let fr = 1.0
+        let fg = 1.0
+        let fb = 1.0
+        if flat_lit {
+            # one normal for the whole triangle
+            let ux = vx[i1] - vx[i0]
+            let uy = vy[i1] - vy[i0]
+            let uz = vz[i1] - vz[i0]
+            let wx = vx[i2] - vx[i0]
+            let wy = vy[i2] - vy[i0]
+            let wz = vz[i2] - vz[i0]
+            let nx = uy * wz - uz * wy
+            let ny = uz * wx - ux * wz
+            let nz = ux * wy - uy * wx
+            let nl = sqrt(nx * nx + ny * ny + nz * nz)
+            if nl > 0.0 {
+                nx = nx / nl
+                ny = ny / nl
+                nz = nz / nl
+            }
+            let mx = (vx[i0] + vx[i1] + vx[i2]) / 3.0
+            let my = (vy[i0] + vy[i1] + vy[i2]) / 3.0
+            let mz = (vz[i0] + vz[i1] + vz[i2]) / 3.0
+            let li = __lit(mx, my, mz, nx, ny, nz, ldx, ldy, ldz, l, two)
+            fr = __clamp01(lr * li)
+            fg = __clamp01(lg * li)
+            fb = __clamp01(lb * li)
+        }
+        for j in 0..3 {
+            let id = i0
+            if j == 1 {
+                id = i1
+            }
+            if j == 2 {
+                id = i2
+            }
+            let o = j * 9
+            poly[o] = vx[id]
+            poly[o + 1] = vy[id]
+            poly[o + 2] = vz[id]
+            poly[o + 3] = cr[id] * fr
+            poly[o + 4] = cg[id] * fg
+            poly[o + 5] = cb[id] * fb
+            poly[o + 6] = uvs[id * 2]
+            poly[o + 7] = uvs[id * 2 + 1]
+            poly[o + 8] = 0.0
+        }
+        let n = 3
+        if in0 and in1 and in2 {
+            for q2 in 0..27 {
+                clipped[q2] = poly[q2]
+            }
+        } else {
+            n = __clip_near(poly, clipped, near)
+        }
+        # project each corner: screen x, y, 1/w, then the values over w
+        for j in 0..n {
+            let o = j * 9
+            let x = clipped[o]
+            let y = clipped[o + 1]
+            let z = clipped[o + 2]
+            let cx = pr[0] * x + pr[1] * y + pr[2] * z + pr[3]
+            let cy = pr[4] * x + pr[5] * y + pr[6] * z + pr[7]
+            let cw = pr[12] * x + pr[13] * y + pr[14] * z + pr[15]
+            let iw = 1.0 / cw
+            scr[o] = (cx * iw + 1.0) * 0.5 * fw
+            scr[o + 1] = (1.0 - cy * iw) * 0.5 * fh
+            scr[o + 2] = iw
+            for q2 in 3..8 {
+                scr[o + q2] = clipped[o + q2] * iw
+            }
+            # distance for fog, over w
+            scr[o + 8] = sqrt(x * x + y * y + z * z) * iw
+        }
+        for j in 1..n - 1 {
+            let base = len(ex)
+            for q2 in 0..9 {
+                push(ex, scr[q2])
+            }
+            for q2 in 0..9 {
+                push(ex, scr[j * 9 + q2])
+            }
+            for q2 in 0..9 {
+                push(ex, scr[(j + 1) * 9 + q2])
+            }
+            push(items, 1)
+            push(items, base)
+            push(items, base + 9)
+            push(items, base + 18)
+        }
+    }
+    let ni = len(items) / 4
+    if s.mode == WIREFRAME {
+        let qw: array[float] = []
+        for z in 0..21 {
+            push(qw, 0.0)
+        }
+        for it in 0..ni {
+            if items[it * 4] == 0 {
+                __raster(c, sv, items[it * 4 + 1], items[it * 4 + 2], items[it * 4 + 3], s, qw, 0, c.h - 1)
+            } else {
+                __raster(c, ex, items[it * 4 + 1], items[it * 4 + 2], items[it * 4 + 3], s, qw, 0, c.h - 1)
+            }
+        }
+        return
+    }
+    # sort the triangles into strips of 32 rows; each strip is filled on its
+    # own (the same picture whether one core or many do it)
+    let nb = (c.h + 31) / 32
+    let counts: array[int] = []
+    for z in 0..nb + 1 {
+        push(counts, 0)
+    }
+    let ylo: array[int] = []
+    let yhi: array[int] = []
+    for it in 0..ni {
+        let ia = items[it * 4 + 1] + 1
+        let ib = items[it * 4 + 2] + 1
+        let ic = items[it * 4 + 3] + 1
+        let ya = 0.0
+        let yb = 0.0
+        let yc = 0.0
+        if items[it * 4] == 0 {
+            ya = sv[ia]
+            yb = sv[ib]
+            yc = sv[ic]
+        } else {
+            ya = ex[ia]
+            yb = ex[ib]
+            yc = ex[ic]
+        }
+        let lo = ya
+        let hi = ya
+        if yb < lo {
+            lo = yb
+        }
+        if yc < lo {
+            lo = yc
+        }
+        if yb > hi {
+            hi = yb
+        }
+        if yc > hi {
+            hi = yc
+        }
+        let b0 = 0
+        let b1 = -1
+        if hi >= 0.0 and lo < fh {
+            b0 = max_i(int(floor(lo)), 0) / 32
+            b1 = min_i(int(ceil(hi)), c.h - 1) / 32
+        }
+        push(ylo, b0)
+        push(yhi, b1)
+        for bb in b0..b1 + 1 {
+            counts[bb + 1] = counts[bb + 1] + 1
+        }
+    }
+    for z in 0..nb {
+        counts[z + 1] = counts[z + 1] + counts[z]
+    }
+    let fill: array[int] = []
+    let bins: array[int] = []
+    for z in 0..nb {
+        push(fill, counts[z])
+    }
+    for z in 0..counts[nb] {
+        push(bins, 0)
+    }
+    for it in 0..ni {
+        for bb in ylo[it]..yhi[it] + 1 {
+            bins[fill[bb]] = it
+            fill[bb] = fill[bb] + 1
+        }
+    }
+    if c.w * c.h < 16384 or nb < 2 or counts[nb] == 0 {
+        for band in 0..nb {
+            __fill_band(c, sv, ex, items, bins, counts[band], counts[band + 1], s, band)
+        }
+    } else {
+        parallel for band in 0..nb {
+            __fill_band(c, sv, ex, items, bins, counts[band], counts[band + 1], s, band)
+        }
+    }
+}
+
+# fills strip `band` (32 rows) with the triangles bins[from..to]
+fn __fill_band(c: Canvas, sv: array[float], ex: array[float], items: array[int], bins: array[int], from: int, to: int, s: Style, band: int) {
+    let q: array[float] = []
+    for z in 0..21 {
+        push(q, 0.0)
+    }
+    let y0 = band * 32
+    let y1 = y0 + 31
+    if y1 > c.h - 1 {
+        y1 = c.h - 1
+    }
+    for j in from..to {
+        let it = bins[j] * 4
+        if items[it] == 0 {
+            __raster(c, sv, items[it + 1], items[it + 2], items[it + 3], s, q, y0, y1)
+        } else {
+            __raster(c, ex, items[it + 1], items[it + 2], items[it + 3], s, q, y0, y1)
+        }
+    }
+}
+
+# corners from..to: camera space, light, projection (see draw)
+fn __vstage(from: int, to: int, a: array[float], nm: array[float], pr: array[float], pos: array[float], nrm: array[float], uvs: array[float], cols: array[int], vx: array[float], vy: array[float], vz: array[float], cr: array[float], cg: array[float], cb: array[float], sv: array[float], pp: array[float], l: Light) {
+    let ldx = pp[0]
+    let ldy = pp[1]
+    let ldz = pp[2]
+    let tr = pp[3] / 255.0
+    let tg = pp[4] / 255.0
+    let tb = pp[5] / 255.0
+    let lr = pp[6]
+    let lg = pp[7]
+    let lb = pp[8]
+    let near = pp[9]
+    let fw = pp[10]
+    let fh = pp[11]
+    let lit = pp[12] > 0.0
+    let two = pp[13] > 0.0
+    let amb = l.ambient
+    let spec = l.specular > 0.0
+    for i in from..to {
+        let i3 = i * 3
+        let px = pos[i3]
+        let py = pos[i3 + 1]
+        let pz = pos[i3 + 2]
+        let x = a[0] * px + a[1] * py + a[2] * pz + a[3]
+        let y = a[4] * px + a[5] * py + a[6] * pz + a[7]
+        let z = a[8] * px + a[9] * py + a[10] * pz + a[11]
+        vx[i] = x
+        vy[i] = y
+        vz[i] = z
+        let k = cols[i]
+        let r = float((k >> 16) & 255) * tr
+        let g = float((k >> 8) & 255) * tg
+        let b = float(k & 255) * tb
+        if lit {
+            let n0 = nrm[i3]
+            let n1 = nrm[i3 + 1]
+            let n2 = nrm[i3 + 2]
+            let nx = nm[0] * n0 + nm[1] * n1 + nm[2] * n2
+            let ny = nm[4] * n0 + nm[5] * n1 + nm[6] * n2
+            let nz = nm[8] * n0 + nm[9] * n1 + nm[10] * n2
+            let nl = sqrt(nx * nx + ny * ny + nz * nz)
+            if nl > 0.0 {
+                nx = nx / nl
+                ny = ny / nl
+                nz = nz / nl
+            }
+            let d = nx * ldx + ny * ldy + nz * ldz
+            if d < 0.0 {
+                if two {
+                    d = 0.0 - d
+                } else {
+                    d = 0.0
+                }
+            }
+            let li = amb + (1.0 - amb) * d
+            let sp = 0.0
+            if spec {
+                sp = __spec(x, y, z, nx, ny, nz, ldx, ldy, ldz, l)
+            }
+            r = r * lr * li + sp * lr
+            g = g * lg * li + sp * lg
+            b = b * lb * li + sp * lb
+        }
+        if r > 1.0 {
+            r = 1.0
+        }
+        if g > 1.0 {
+            g = 1.0
+        }
+        if b > 1.0 {
+            b = 1.0
+        }
+        cr[i] = r
+        cg[i] = g
+        cb[i] = b
+        let cx = pr[0] * x + pr[1] * y + pr[2] * z + pr[3]
+        let cy = pr[4] * x + pr[5] * y + pr[6] * z + pr[7]
+        let cw = pr[12] * x + pr[13] * y + pr[14] * z + pr[15]
+        let iw = 0.0
+        if z <= near {
+            iw = 1.0 / cw
+        }
+        let o = i * 9
+        sv[o] = (cx * iw + 1.0) * 0.5 * fw
+        sv[o + 1] = (1.0 - cy * iw) * 0.5 * fh
+        sv[o + 2] = iw
+        sv[o + 3] = r * iw
+        sv[o + 4] = g * iw
+        sv[o + 5] = b * iw
+        sv[o + 6] = uvs[i * 2] * iw
+        sv[o + 7] = uvs[i * 2 + 1] * iw
+        sv[o + 8] = sqrt(x * x + y * y + z * z) * iw
+    }
+}
+
+# Lambert light (with ambient) at a point with normal n
+# (two: a triangle seen from behind is lit like its front)
+fn __lit(x: float, y: float, z: float, nx: float, ny: float, nz: float, lx: float, ly: float, lz: float, l: Light, two: bool) -> float {
+    let d = nx * lx + ny * ly + nz * lz
+    if d < 0.0 {
+        if two {
+            d = 0.0 - d
+        } else {
+            d = 0.0
+        }
+    }
+    return l.ambient + (1.0 - l.ambient) * d
+}
+
+# Blinn-Phong highlight
+fn __spec(x: float, y: float, z: float, nx: float, ny: float, nz: float, lx: float, ly: float, lz: float, l: Light) -> float {
+    if l.specular <= 0.0 {
+        return 0.0
+    }
+    let vl = sqrt(x * x + y * y + z * z)
+    if vl == 0.0 {
+        return 0.0
+    }
+    let hx = lx - x / vl
+    let hy = ly - y / vl
+    let hz = lz - z / vl
+    let hl = sqrt(hx * hx + hy * hy + hz * hz)
+    if hl == 0.0 {
+        return 0.0
+    }
+    let d = (nx * hx + ny * hy + nz * hz) / hl
+    if d <= 0.0 or nx * lx + ny * ly + nz * lz <= 0.0 {
+        return 0.0
+    }
+    return l.specular * pow(d, l.shininess)
+}
+
+# keeps the part of the 3-corner polygon in front of the near plane
+# (z <= near); returns how many corners are left (0, 3 or 4)
+fn __clip_near(p: array[float], out: array[float], near: float) -> int {
+    let n = 0
+    for j in 0..3 {
+        let a = j * 9
+        let b = ((j + 1) % 3) * 9
+        let za = p[a + 2]
+        let zb = p[b + 2]
+        let ina = za <= near
+        let inb = zb <= near
+        if ina {
+            for q in 0..9 {
+                out[n * 9 + q] = p[a + q]
+            }
+            n += 1
+        }
+        if ina != inb {
+            let t = (near - za) / (zb - za)
+            for q in 0..9 {
+                out[n * 9 + q] = p[a + q] + (p[b + q] - p[a + q]) * t
+            }
+            n += 1
+        }
+    }
+    return n
+}
+
+# fills one projected triangle (corners at offsets a, b, d in v)
+fn __raster(c: Canvas, v: array[float], a: int, b: int, d: int, s: Style, q: array[float], ylo: int, yhi: int) {
+    let x0 = v[a]
+    let y0 = v[a + 1]
+    let x1 = v[b]
+    let y1 = v[b + 1]
+    let x2 = v[d]
+    let y2 = v[d + 1]
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if area == 0.0 {
+        return
+    }
+    # counter-clockwise in 3D is clockwise on the screen (y points down)
+    if area > 0.0 and s.cull {
+        return
+    }
+    if s.mode == 1 {
+        let col = rgbf(__clamp01(v[a + 3] / v[a + 2]), __clamp01(v[a + 4] / v[a + 2]), __clamp01(v[a + 5] / v[a + 2]))
+        line(c, int(x0), int(y0), int(x1), int(y1), col)
+        line(c, int(x1), int(y1), int(x2), int(y2), col)
+        line(c, int(x2), int(y2), int(x0), int(y0), col)
+        return
+    }
+    let w = c.w
+    let lo = x0
+    let hi = x0
+    if x1 < lo {
+        lo = x1
+    }
+    if x2 < lo {
+        lo = x2
+    }
+    if x1 > hi {
+        hi = x1
+    }
+    if x2 > hi {
+        hi = x2
+    }
+    let bx0 = int(floor(lo))
+    let bx1 = int(ceil(hi))
+    lo = y0
+    hi = y0
+    if y1 < lo {
+        lo = y1
+    }
+    if y2 < lo {
+        lo = y2
+    }
+    if y1 > hi {
+        hi = y1
+    }
+    if y2 > hi {
+        hi = y2
+    }
+    let by0 = int(floor(lo))
+    let by1 = int(ceil(hi))
+    if bx0 < 0 {
+        bx0 = 0
+    }
+    if by0 < ylo {
+        by0 = ylo
+    }
+    if bx1 > w - 1 {
+        bx1 = w - 1
+    }
+    if by1 > yhi {
+        by1 = yhi
+    }
+    if bx0 > bx1 or by0 > by1 {
+        return
+    }
+    let inv = 1.0 / area
+    # edge functions step by these per pixel to the right (dx) and down (dy)
+    let e0dx = (y1 - y2) * inv
+    let e0dy = (x2 - x1) * inv
+    let e1dx = (y2 - y0) * inv
+    let e1dy = (x0 - x2) * inv
+    let e2dx = (y0 - y1) * inv
+    let e2dy = (x1 - x0) * inv
+    let sx = float(bx0) + 0.5
+    let sy = float(by0) + 0.5
+    let e0r = ((x2 - x1) * (sy - y1) - (y2 - y1) * (sx - x1)) * inv
+    let e1r = ((x0 - x2) * (sy - y2) - (y0 - y2) * (sx - x2)) * inv
+    let e2r = ((x1 - x0) * (sy - y0) - (y1 - y0) * (sx - x0)) * inv
+    if s.tex_w != 0 or s.fog >= 0 {
+        # every value over w is a flat plane on the screen: its start at
+        # the first pixel and its steps right and down (3 numbers a value)
+        for k in 2..9 {
+            let va = v[a + k]
+            let vb = v[b + k]
+            let vc = v[d + k]
+            let sc = 1.0
+            if k >= 3 and k <= 5 {
+                sc = 255.0
+            }
+            let o = (k - 2) * 3
+            q[o] = (e0r * va + e1r * vb + e2r * vc) * sc
+            q[o + 1] = (e0dx * va + e1dx * vb + e2dx * vc) * sc
+            q[o + 2] = (e0dy * va + e1dy * vb + e2dy * vc) * sc
+        }
+        __fill_full(c, bx0, by0, bx1, by1, e0r, e1r, e2r, e0dx, e1dx, e2dx, e0dy, e1dy, e2dy, q, s)
+        return
+    }
+    # colors only: 1/w and r, g, b (0..255) over w step across the screen
+    let wa = v[a + 2]
+    let wb = v[b + 2]
+    let wc = v[d + 2]
+    let iwr = e0r * wa + e1r * wb + e2r * wc
+    let iwdx = e0dx * wa + e1dx * wb + e2dx * wc
+    let iwdy = e0dy * wa + e1dy * wb + e2dy * wc
+    wa = v[a + 3] * 255.0
+    wb = v[b + 3] * 255.0
+    wc = v[d + 3] * 255.0
+    let rr = e0r * wa + e1r * wb + e2r * wc
+    let rdx = e0dx * wa + e1dx * wb + e2dx * wc
+    let rdy = e0dy * wa + e1dy * wb + e2dy * wc
+    wa = v[a + 4] * 255.0
+    wb = v[b + 4] * 255.0
+    wc = v[d + 4] * 255.0
+    let gr = e0r * wa + e1r * wb + e2r * wc
+    let gdx = e0dx * wa + e1dx * wb + e2dx * wc
+    let gdy = e0dy * wa + e1dy * wb + e2dy * wc
+    wa = v[a + 5] * 255.0
+    wb = v[b + 5] * 255.0
+    wc = v[d + 5] * 255.0
+    let br = e0r * wa + e1r * wb + e2r * wc
+    let bdx = e0dx * wa + e1dx * wb + e2dx * wc
+    let bdy = e0dy * wa + e1dy * wb + e2dy * wc
+    let px = c.px
+    let depth = c.depth
+    for y in by0..by1 + 1 {
+        let e0 = e0r
+        let e1 = e1r
+        let e2 = e2r
+        let iw = iwr
+        let rw = rr
+        let gw = gr
+        let bw = br
+        let row = y * w
+        let inside = false
+        for x in bx0..bx1 + 1 {
+            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
+                inside = true
+                let i = row + x
+                if iw > depth[i] {
+                    depth[i] = iw
+                    let ww = 1.0 / iw
+                    px[i] = (int(rw * ww + 0.5) << 16) | (int(gw * ww + 0.5) << 8) | int(bw * ww + 0.5)
+                }
+            } else if inside {
+                break
+            }
+            e0 = e0 + e0dx
+            e1 = e1 + e1dx
+            e2 = e2 + e2dx
+            iw = iw + iwdx
+            rw = rw + rdx
+            gw = gw + gdx
+            bw = bw + bdx
+        }
+        e0r = e0r + e0dy
+        e1r = e1r + e1dy
+        e2r = e2r + e2dy
+        iwr = iwr + iwdy
+        rr = rr + rdy
+        gr = gr + gdy
+        br = br + bdy
+    }
+}
+
+# the pixels of a triangle with a texture and/or fog
+fn __fill_full(c: Canvas, bx0: int, by0: int, bx1: int, by1: int, e0r: float, e1r: float, e2r: float, e0dx: float, e1dx: float, e2dx: float, e0dy: float, e1dy: float, e2dy: float, q: array[float], s: Style) {
+    let px = c.px
+    let depth = c.depth
+    let w = c.w
+    let tex = s.tex
+    let tw = s.tex_w
+    let th = s.tex_h
+    let ftw = float(tw)
+    let fth = float(th)
+    let has_tex = tw > 0
+    let fog = s.fog >= 0
+    let fog_r = float((s.fog >> 16) & 255)
+    let fog_g = float((s.fog >> 8) & 255)
+    let fog_b = float(s.fog & 255)
+    let fog_near = s.fog_near
+    let fog_k = s.fog_far - s.fog_near
+    if fog_k <= 0.0 {
+        fog_k = 1.0
+    }
+    fog_k = 1.0 / fog_k
+    let iwr = q[0]
+    let rr = q[3]
+    let gr = q[6]
+    let br = q[9]
+    let ur = q[12]
+    let vr = q[15]
+    let fr = q[18]
+    for y in by0..by1 + 1 {
+        let e0 = e0r
+        let e1 = e1r
+        let e2 = e2r
+        let iw = iwr
+        let rw = rr
+        let gw = gr
+        let bw = br
+        let uw = ur
+        let vw = vr
+        let fw = fr
+        let row = y * w
+        let inside = false
+        for x in bx0..bx1 + 1 {
+            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
+                inside = true
+                let i = row + x
+                if iw > depth[i] {
+                    depth[i] = iw
+                    let ww = 1.0 / iw
+                    let r = rw * ww
+                    let g = gw * ww
+                    let bl = bw * ww
+                    if has_tex {
+                        # the texture repeats: keep the part after the point
+                        let fu = uw * ww
+                        let fv = vw * ww
+                        let tx = int((fu - floor(fu)) * ftw)
+                        let ty = int((fv - floor(fv)) * fth)
+                        if tx >= tw {
+                            tx = tw - 1
+                        }
+                        if ty >= th {
+                            ty = th - 1
+                        }
+                        let k = tex[ty * tw + tx]
+                        r = r * float((k >> 16) & 255) / 255.0
+                        g = g * float((k >> 8) & 255) / 255.0
+                        bl = bl * float(k & 255) / 255.0
+                    }
+                    if fog {
+                        let f = (fw * ww - fog_near) * fog_k
+                        if f < 0.0 {
+                            f = 0.0
+                        }
+                        if f > 1.0 {
+                            f = 1.0
+                        }
+                        r = r + (fog_r - r) * f
+                        g = g + (fog_g - g) * f
+                        bl = bl + (fog_b - bl) * f
+                    }
+                    px[i] = (int(r + 0.5) << 16) | (int(g + 0.5) << 8) | int(bl + 0.5)
+                }
+            } else if inside {
+                break
+            }
+            e0 = e0 + e0dx
+            e1 = e1 + e1dx
+            e2 = e2 + e2dx
+            iw = iw + q[1]
+            rw = rw + q[4]
+            gw = gw + q[7]
+            bw = bw + q[10]
+            uw = uw + q[13]
+            vw = vw + q[16]
+            fw = fw + q[19]
+        }
+        e0r = e0r + e0dy
+        e1r = e1r + e1dy
+        e2r = e2r + e2dy
+        iwr = iwr + q[2]
+        rr = rr + q[5]
+        gr = gr + q[8]
+        br = br + q[11]
+        ur = ur + q[14]
+        vr = vr + q[17]
+        fr = fr + q[20]
+    }
+}
+
+fn __clamp01(x: float) -> float {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+# r, g, b from 0..1 (bigger is cut) into 0xRRGGBB
+fn __pack(r: float, g: float, b: float) -> int {
+    let ri = int(r * 255.0 + 0.5)
+    let gi = int(g * 255.0 + 0.5)
+    let bi = int(b * 255.0 + 0.5)
+    if ri > 255 {
+        ri = 255
+    }
+    if gi > 255 {
+        gi = 255
+    }
+    if bi > 255 {
+        bi = 255
+    }
+    if ri < 0 {
+        ri = 0
+    }
+    if gi < 0 {
+        gi = 0
+    }
+    if bi < 0 {
+        bi = 0
+    }
+    return (ri << 16) | (gi << 8) | bi
+}
+
+# a texture: squares of two colors, n by n
+fn checker(size: int, n: int, a: int, b: int) -> Canvas {
+    let t = canvas(size, size)
+    let cell = max_i(size / n, 1)
+    for y in 0..size {
+        for x in 0..size {
+            if (x / cell + y / cell) % 2 == 0 {
+                t.px[y * size + x] = a
+            } else {
+                t.px[y * size + x] = b
+            }
+        }
+    }
+    return t
+}
+
+# ============================================================================
+# ray tracing helpers: a ray starts at o and goes along d (length 1)
+# ============================================================================
+# distance along the ray to a ball, or -1.0 if it misses
+fn hit_sphere(o: Vec3, d: Vec3, center: Vec3, radius: float) -> float {
+    let ox = o.x - center.x
+    let oy = o.y - center.y
+    let oz = o.z - center.z
+    let b = ox * d.x + oy * d.y + oz * d.z
+    let cc = ox * ox + oy * oy + oz * oz - radius * radius
+    let disc = b * b - cc
+    if disc < 0.0 {
+        return -1.0
+    }
+    let sq = sqrt(disc)
+    let t = 0.0 - b - sq
+    if t > 0.0001 {
+        return t
+    }
+    t = 0.0 - b + sq
+    if t > 0.0001 {
+        return t
+    }
+    return -1.0
+}
+
+# distance to the flat surface through point p with normal n, or -1.0
+fn hit_plane(o: Vec3, d: Vec3, p: Vec3, n: Vec3) -> float {
+    let den = d.x * n.x + d.y * n.y + d.z * n.z
+    if abs(den) < 0.000000001 {
+        return -1.0
+    }
+    let t = ((p.x - o.x) * n.x + (p.y - o.y) * n.y + (p.z - o.z) * n.z) / den
+    if t > 0.0001 {
+        return t
+    }
+    return -1.0
+}
+
+# distance to triangle a, b, c (either side), or -1.0
+fn hit_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float {
+    let e1x = b.x - a.x
+    let e1y = b.y - a.y
+    let e1z = b.z - a.z
+    let e2x = c.x - a.x
+    let e2y = c.y - a.y
+    let e2z = c.z - a.z
+    let px = d.y * e2z - d.z * e2y
+    let py = d.z * e2x - d.x * e2z
+    let pz = d.x * e2y - d.y * e2x
+    let det = e1x * px + e1y * py + e1z * pz
+    if abs(det) < 0.000000001 {
+        return -1.0
+    }
+    let inv = 1.0 / det
+    let tx = o.x - a.x
+    let ty = o.y - a.y
+    let tz = o.z - a.z
+    let u = (tx * px + ty * py + tz * pz) * inv
+    if u < 0.0 or u > 1.0 {
+        return -1.0
+    }
+    let qx = ty * e1z - tz * e1y
+    let qy = tz * e1x - tx * e1z
+    let qz = tx * e1y - ty * e1x
+    let v = (d.x * qx + d.y * qy + d.z * qz) * inv
+    if v < 0.0 or u + v > 1.0 {
+        return -1.0
+    }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv
+    if t > 0.0001 {
+        return t
+    }
+    return -1.0
+}
+
+# the ray through pixel x, y of a w x h picture, from camera cam
+fn camera_ray(cam: Camera, x: float, y: float, w: int, h: int) -> Vec3 {
+    let f = normalize(vsub(cam.target, cam.eye))
+    let r = normalize(cross(f, v3(0.0, 1.0, 0.0)))
+    let u = cross(r, f)
+    let k = tan(cam.fov * 3.141592653589793 / 360.0)
+    let sx = (2.0 * (x + 0.5) / float(w) - 1.0) * k * float(w) / float(h)
+    let sy = (1.0 - 2.0 * (y + 0.5) / float(h)) * k
+    return normalize(Vec3(f.x + r.x * sx + u.x * sy, f.y + r.y * sx + u.y * sy, f.z + r.z * sx + u.z * sy))
+}
+
+# ============================================================================
+# whole-picture effects
+# ============================================================================
+# a smaller copy: each k x k block becomes one pixel (smooths edges when
+# drawn k times bigger first)
+fn downsample(c: Canvas, k: int) -> Canvas {
+    let w = c.w / k
+    let h = c.h / k
+    let out = canvas(w, h)
+    let src = c.px
+    let dst = out.px
+    let n = k * k
+    for y in 0..h {
+        for x in 0..w {
+            let r = 0
+            let g = 0
+            let b = 0
+            for dy in 0..k {
+                let row = (y * k + dy) * c.w + x * k
+                for dx in 0..k {
+                    let p = src[row + dx]
+                    r += (p >> 16) & 255
+                    g += (p >> 8) & 255
+                    b += p & 255
+                }
+            }
+            dst[y * w + x] = ((r + n / 2) / n << 16) | ((g + n / 2) / n << 8) | ((b + n / 2) / n)
+        }
+    }
+    return out
+}
+
+# copies picture src onto c with its top left at x, y
+fn blit(c: Canvas, src: Canvas, x: int, y: int) {
+    for sy in 0..src.h {
+        let ty = y + sy
+        if ty >= 0 and ty < c.h {
+            for sx in 0..src.w {
+                let tx = x + sx
+                if tx >= 0 and tx < c.w {
+                    c.px[ty * c.w + tx] = src.px[sy * src.w + sx]
+                }
+            }
+        }
+    }
+}
+
+# dark edges toward the corners; k like 0.5
+fn vignette(c: Canvas, k: float) {
+    let px = c.px
+    let w = c.w
+    let h = c.h
+    let hx = float(w) / 2.0
+    let hy = float(h) / 2.0
+    let m = hx * hx + hy * hy
+    for y in 0..h {
+        for x in 0..w {
+            let dx = float(x) + 0.5 - hx
+            let dy = float(y) + 0.5 - hy
+            let f = 1.0 - k * (dx * dx + dy * dy) / m
+            let p = px[y * w + x]
+            px[y * w + x] = __pack(float((p >> 16) & 255) / 255.0 * f, float((p >> 8) & 255) / 255.0 * f, float(p & 255) / 255.0 * f)
+        }
+    }
+}
+
+# a picture of the depth buffer: near is white, far is black
+fn depth_picture(c: Canvas) -> Canvas {
+    let out = canvas(c.w, c.h)
+    let lo = 0.0
+    let hi = 0.0
+    let first = true
+    for d in c.depth {
+        if d > 0.0 {
+            if first or d < lo {
+                lo = d
+            }
+            if first or d > hi {
+                hi = d
+            }
+            first = false
+        }
+    }
+    let span = hi - lo
+    if span <= 0.0 {
+        span = 1.0
+    }
+    for i in 0..len(c.depth) {
+        let d = c.depth[i]
+        if d > 0.0 {
+            let k = 0.2 + 0.8 * (d - lo) / span
+            out.px[i] = rgbf(k, k, k)
+        }
+    }
+    return out
+}
+
+# ============================================================================
+# saving and loading pictures
+# ============================================================================
+# the picture as a .bmp file (opens everywhere)
+fn bmp_bytes(c: Canvas) -> string {
+    let w = c.w
+    let h = c.h
+    let row = (w * 3 + 3) / 4 * 4
+    let size = 54 + row * h
+    let p = __alloc_bytes(size + 8)
+    for i in 0..size {
+        __store8(p + i, 0)
+    }
+    __store8(p, 66)
+    __store8(p + 1, 77)
+    __store32(p + 2, size)
+    __store32(p + 10, 54)
+    __store32(p + 14, 40)
+    __store32(p + 18, w)
+    __store32(p + 22, h)
+    __store8(p + 26, 1)
+    __store8(p + 28, 24)
+    __store32(p + 34, row * h)
+    __store32(p + 38, 2835)
+    __store32(p + 42, 2835)
+    let px = c.px
+    for y in 0..h {
+        let at = p + 54 + (h - 1 - y) * row
+        let src = y * w
+        for x in 0..w {
+            let k = px[src + x]
+            let q = at + x * 3
+            __store8(q, k & 255)
+            __store8(q + 1, (k >> 8) & 255)
+            __store8(q + 2, (k >> 16) & 255)
+        }
+    }
+    return __str(p, size)
+}
+
+fn save_bmp(c: Canvas, path: string) {
+    write_file(path, bmp_bytes(c))
+}
+
+# the picture as a binary .ppm file (P6)
+fn ppm_bytes(c: Canvas) -> string {
+    let head = "P6\n" + str(c.w) + " " + str(c.h) + "\n255\n"
+    let n = c.w * c.h
+    let p = __alloc_bytes(n * 3 + 8)
+    let px = c.px
+    for i in 0..n {
+        let k = px[i]
+        __store8(p + i * 3, (k >> 16) & 255)
+        __store8(p + i * 3 + 1, (k >> 8) & 255)
+        __store8(p + i * 3 + 2, k & 255)
+    }
+    return head + __str(p, n * 3)
+}
+
+fn save_ppm(c: Canvas, path: string) {
+    write_file(path, ppm_bytes(c))
+}
+
+# reads a .ppm (P6 or P3) or a 24/32-bit .bmp file; a 1x1 black picture if
+# it cannot
+fn load_picture(path: string) -> Canvas {
+    let s = read_file(path)
+    if len(s) > 54 and byte_at(s, 0) == 66 and byte_at(s, 1) == 77 {
+        return __load_bmp(s)
+    }
+    if len(s) > 2 and byte_at(s, 0) == 80 and (byte_at(s, 1) == 54 or byte_at(s, 1) == 51) {
+        return __load_ppm(s)
+    }
+    return canvas(1, 1)
+}
+
+fn __u32(s: string, i: int) -> int {
+    return byte_at(s, i) | (byte_at(s, i + 1) << 8) | (byte_at(s, i + 2) << 16) | (byte_at(s, i + 3) << 24)
+}
+
+fn __load_bmp(s: string) -> Canvas {
+    let off = __u32(s, 10)
+    let w = __u32(s, 18)
+    let h = __u32(s, 22)
+    let down = true
+    if h >= 2147483648 {
+        h = 4294967296 - h
+        down = false
+    }
+    let bpp = byte_at(s, 28)
+    let bytes = bpp / 8
+    if bytes < 3 {
+        return canvas(1, 1)
+    }
+    let row = (w * bytes + 3) / 4 * 4
+    let c = canvas(w, h)
+    for y in 0..h {
+        let sy = y
+        if down {
+            sy = h - 1 - y
+        }
+        for x in 0..w {
+            let q = off + sy * row + x * bytes
+            c.px[y * w + x] = (byte_at(s, q + 2) << 16) | (byte_at(s, q + 1) << 8) | byte_at(s, q)
+        }
+    }
+    return c
+}
+
+# P6 / P3 header numbers, skipping # comments
+fn __load_ppm(s: string) -> Canvas {
+    let nums: array[int] = []
+    let i = 2
+    while len(nums) < 3 and i < len(s) {
+        let ch = byte_at(s, i)
+        if ch == 35 {
+            while i < len(s) and byte_at(s, i) != 10 {
+                i += 1
+            }
+        } else if ch >= 48 and ch <= 57 {
+            let v = 0
+            while i < len(s) and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 {
+                v = v * 10 + byte_at(s, i) - 48
+                i += 1
+            }
+            push(nums, v)
+            continue
+        }
+        i += 1
+    }
+    if len(nums) < 3 {
+        return canvas(1, 1)
+    }
+    # one space or line break ends the header
+    i += 1
+    let w = nums[0]
+    let h = nums[1]
+    let mx = nums[2]
+    if mx <= 0 {
+        mx = 255
+    }
+    let c = canvas(w, h)
+    if byte_at(s, 1) == 54 {
+        let at = i
+        for k in 0..w * h {
+            let q = at + k * 3
+            c.px[k] = (byte_at(s, q) * 255 / mx << 16) | (byte_at(s, q + 1) * 255 / mx << 8) | byte_at(s, q + 2) * 255 / mx
+        }
+        return c
+    }
+    let vals: array[int] = []
+    for word in split(replace(replace(slice(s, i, len(s)), "\n", " "), "\t", " "), " ") {
+        if word != "" {
+            push(vals, to_int(word))
+        }
+    }
+    for k in 0..w * h {
+        if k * 3 + 2 < len(vals) {
+            c.px[k] = rgb(vals[k * 3] * 255 / mx, vals[k * 3 + 1] * 255 / mx, vals[k * 3 + 2] * 255 / mx)
+        }
+    }
+    return c
+}
+
+# the picture in the terminal with true colors, two pixels a character
+# (pick a small canvas or downsample first)
+fn ansi(c: Canvas) -> string {
+    let out = ""
+    let y = 0
+    while y < c.h {
+        let ln = ""
+        for x in 0..c.w {
+            let top = c.px[y * c.w + x]
+            let bot = 0
+            if y + 1 < c.h {
+                bot = c.px[(y + 1) * c.w + x]
+            }
+            ln = ln + "\e[38;2;" + str((top >> 16) & 255) + ";" + str((top >> 8) & 255) + ";" + str(top & 255) + "m\e[48;2;" + str((bot >> 16) & 255) + ";" + str((bot >> 8) & 255) + ";" + str(bot & 255) + "m▀"
+        }
+        out = out + ln + "\e[0m\n"
+        y += 2
+    }
+    return out
+}
+
+# the picture as text, one character a pixel, darker to brighter
+fn ascii(c: Canvas) -> string {
+    let shades = " .:-=+*#%@"
+    let out = ""
+    for y in 0..c.h {
+        let ln = ""
+        for x in 0..c.w {
+            let p = c.px[y * c.w + x]
+            let l = (((p >> 16) & 255) * 30 + ((p >> 8) & 255) * 59 + (p & 255) * 11) / 100
+            ln = ln + char_at(shades, l * 9 / 255)
+        }
+        out = out + ln + "\n"
+    }
+    return out
+}
+
+# a short check value for a picture (handy in tests)
+fn picture_hash(c: Canvas) -> int {
+    let h = 1469598103
+    for p in c.px {
+        h = (h * 31 + p) % 1000000007
+    }
+    return h
+}
