@@ -64,7 +64,7 @@ bin/slop install
 | `slop convert hello.rs` | turns code in another language into Slop (see below) |
 | `slop sync` / `slop update` | gets missing packages / gets the newest versions |
 | `slop version` / `slop help` | shows the version / all commands |
-| `--target SYSTEM` | builds for another system from any system: `linux`, `linux-arm64`, `macos`, `macos-arm64`, `windows`, `windows-arm64` |
+| `--target SYSTEM` | builds for another system from any system: `linux`, `linux-arm64`, `macos`, `macos-arm64`, `windows`, `windows-arm64`; microcontrollers: `esp32`, `arduino`, `bare`, and `c` (a simulated board on your computer) (see MCU.md) |
 
 `slop app.slop` (with no command) still builds `./app`.
 
@@ -424,6 +424,8 @@ Modules that come with Slop, built into `slop` itself (nothing to download). Put
 | `strings` | `pad_left`, `center`, `title_case`, `capitalize`, `words`, `lines`, `count`, `is_digit`, `trim_left`, `strip_suffix`, ... |
 | `random` | `random_int`, `random_float`, `coin_flip`, `pick_string`, `shuffle_ints`, `seed` |
 | `render` | 3D and 2D drawing on the CPU: `canvas`, `draw`, `mesh_torus`, `load_obj`, `camera`, `textured`, `save_bmp`, ray hits (see RENDER.md) |
+| `board` | microcontrollers (ESP32, Arduino, Pico): `pin_mode`, `pin_write`, `analog_read`, `pwm`, `servo`, `neopixel`, `i2c_read_reg`, `spi_transfer`, `uart_open`, `wifi_connect`, `deep_sleep_ms` (see MCU.md) |
+| `sensors` | sensor drivers: BME280, MPU6050, SHT31, BH1750, DHT11/22, DS18B20, HC-SR04 (see MCU.md) |
 | `time` | `sleep(ms)`, `now_ms`, `elapsed_ms`, `format_duration` |
 | `files` | `read_lines`, `write_lines`, `append_file`, `join_path`, `file_name`, `extension`, `exists` |
 | `csv` | `read_csv`, `parse_csv`, `write_csv`, `to_csv_line` |
@@ -608,6 +610,27 @@ for t in tasks {
 - Global variables are shared. Wrap changes to shared values in `lock()` / `unlock()`.
 - Join a thread before the function that started it returns if you passed it strings or lists.
 
+
+## Microcontrollers and sensors
+
+Slop runs on ESP32 (every model), Arduino boards and the Raspberry Pi Pico. It turns the program into C for the board's own tools:
+
+```bash
+slop --target esp32 weather.slop
+```
+
+```slop
+use "sensors"
+i2c_open(0, 21, 22, 400000)
+bme = bme280_open(0, 0x76)
+while true {
+    w = bme280_read(bme)
+    print(w.temp_c, w.humidity, w.pressure_hpa)
+    delay_ms(1000)
+}
+```
+
+`--target c` runs the same program on your computer with a simulated board and sensors. See MCU.md.
 
 ## License
 

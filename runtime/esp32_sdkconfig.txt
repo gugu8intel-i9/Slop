@@ -1,0 +1,8 @@
+# Made by the Slop compiler
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# a Slop program may run a long loop without pausing
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+# room for bigger programs: a 1.5 MB app (any board with 2 MB of flash or more)
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

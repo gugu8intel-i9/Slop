@@ -1,0 +1,58 @@
+# Low-level CPU control on a microcontroller (see std/cpu.slop). One core runs
+# Slop; the board's C file (slop_hal) answers the questions.
+
+fn __cpux_vendor() -> string {
+    return __cpux_model()
+}
+
+fn __cpux_model() -> string {
+    p = __syscall(1013)
+    if p == 0 {
+        return "microcontroller"
+    }
+    return __str(p, __strlen(p))
+}
+
+fn __cpux_logical() -> int {
+    return 1
+}
+
+fn __cpux_physical() -> int {
+    return 1
+}
+
+fn __cpux_has(feature: string) -> bool {
+    return false
+}
+
+fn __cpux_cache_line() -> int {
+    return 32
+}
+
+fn __cpux_cache_size(level: int) -> int {
+    return 0
+}
+
+fn __cpux_pin(core: int) -> bool {
+    return core == 0
+}
+
+fn __cpux_unpin() -> bool {
+    return true
+}
+
+fn __cpux_current() -> int {
+    return 0
+}
+
+fn __cpux_priority(level: string) -> bool {
+    return level == "low" or level == "normal" or level == "high"
+}
+
+fn __cpux_yield() {
+    __syscall(1018)
+}
+
+fn __cpux_thread_time_ns() -> int {
+    return __clock_ns()
+}
