@@ -1,0 +1,439 @@
+# board: pins, I2C, SPI, serial ports, Wi-Fi and LED strips on a
+# microcontroller (ESP32, Arduino boards, Raspberry Pi Pico...). See MCU.md.
+#   use "board"
+#   pin_mode(2, OUTPUT)
+#   while true {
+#       pin_write(2, true)
+#       delay_ms(500)
+#       pin_write(2, false)
+#       delay_ms(500)
+#   }
+# Build with: slop --target esp32 blink.slop   (or arduino, c, bare)
+# Built with --target c, it runs on a computer with a simulated board: pins
+# remember what was written, and a few I2C sensors answer (see sensors.slop).
+# In a normal build on a computer, pins are remembered and buses do nothing.
+
+INPUT = 0
+OUTPUT = 1
+INPUT_PULLUP = 2
+INPUT_PULLDOWN = 3
+OPEN_DRAIN = 4
+
+# true when the program runs on a board (or the --target c simulated one)
+fn on_board() -> bool {
+    return __arch() == 3
+}
+
+# ---------- time ----------
+
+fn delay_ms(ms: int) {
+    if ms > 0 {
+        __sleep_ms(ms)
+    }
+}
+
+fn delay_us(us: int) {
+    if us <= 0 {
+        return
+    }
+    if on_board() {
+        __syscall(1005, us)
+        return
+    }
+    end = __clock_ns() + us * 1000
+    if us >= 2000 {
+        __sleep_ms(us / 1000)
+    }
+    while __clock_ns() < end {
+    }
+}
+
+# time since start-up
+fn millis() -> int {
+    return __clock_ns() / 1000000
+}
+
+fn micros() -> int {
+    return __clock_ns() / 1000
+}
+
+# ---------- the chip ----------
+
+fn chip_name() -> string {
+    if not on_board() {
+        return "computer"
+    }
+    p = __syscall(1013)
+    if p <= 0 {
+        return "board"
+    }
+    return __str(p, __strlen(p))
+}
+
+# bytes of memory still free on the chip
+fn free_memory() -> int {
+    if not on_board() {
+        return __ramx_available()
+    }
+    return __syscall(1016)
+}
+
+fn cpu_mhz() -> int {
+    if not on_board() {
+        return 0
+    }
+    v = __syscall(1017)
+    if v < 0 {
+        return 0
+    }
+    return v
+}
+
+fn restart() {
+    if on_board() {
+        __syscall(1014)
+    }
+}
+
+# power almost everything off for a while, then start again from the top
+# (ESP32, ESP8266; other boards wait and then end the program)
+fn deep_sleep_ms(ms: int) {
+    if on_board() {
+        __syscall(1015, ms * 1000)
+    } else {
+        __sleep_ms(ms)
+    }
+}
+
+# lets the chip do its own work (Wi-Fi, watchdog) inside a long loop
+fn board_yield() {
+    if on_board() {
+        __syscall(1018)
+    }
+}
+
+# ---------- pins ----------
+
+__bd_sim_pins: array[int] = []
+
+fn __bd_sim(pin: int) -> int {
+    while len(__bd_sim_pins) <= pin {
+        push(__bd_sim_pins, 0)
+    }
+    return pin
+}
+
+fn pin_mode(pin: int, mode: int) {
+    if on_board() {
+        __syscall(1020, pin, mode)
+    }
+}
+
+fn pin_write(pin: int, on: bool) {
+    v = 0
+    if on {
+        v = 1
+    }
+    if on_board() {
+        __syscall(1021, pin, v)
+    } else if pin >= 0 {
+        __bd_sim_pins[__bd_sim(pin)] = v
+    }
+}
+
+fn pin_read(pin: int) -> bool {
+    if on_board() {
+        return __syscall(1022, pin) == 1
+    }
+    if pin < 0 {
+        return false
+    }
+    return __bd_sim_pins[__bd_sim(pin)] == 1
+}
+
+fn pin_toggle(pin: int) {
+    pin_write(pin, not pin_read(pin))
+}
+
+# raw reading: 0-4095 on ESP32, 0-1023 on most Arduino boards
+fn analog_read(pin: int) -> int {
+    if not on_board() {
+        return 0
+    }
+    return __syscall(1023, pin)
+}
+
+# the voltage on an analog pin, in millivolts (calibrated on ESP32)
+fn analog_millivolts(pin: int) -> int {
+    if not on_board() {
+        return 0
+    }
+    return __syscall(1024, pin)
+}
+
+# a square wave: hz times a second, on for duty (0.0 to 1.0) of each one.
+# For LED brightness, motors and buzzers.
+fn pwm(pin: int, hz: int, duty: float) -> bool {
+    if not on_board() {
+        return true
+    }
+    d = int(duty * 65535 + 0.5)
+    if d < 0 {
+        d = 0
+    }
+    if d > 65535 {
+        d = 65535
+    }
+    return __syscall(1025, pin, hz, d) == 0
+}
+
+fn pwm_off(pin: int) {
+    if on_board() {
+        __syscall(1025, pin, 0, 0)
+    }
+}
+
+# a servo motor angle, 0 to 180 degrees (50 Hz, 0.5-2.5 ms pulses)
+fn servo(pin: int, degrees: float) -> bool {
+    a = degrees
+    if a < 0 {
+        a = 0.0
+    }
+    if a > 180 {
+        a = 180.0
+    }
+    return pwm(pin, 50, (0.5 + a / 90.0) / 20.0)
+}
+
+# a real voltage out (ESP32: pins 25 and 26), value 0-255
+fn dac_write(pin: int, value: int) -> bool {
+    if not on_board() {
+        return true
+    }
+    return __syscall(1026, pin, value) == 0
+}
+
+# touch pins on ESP32: smaller (or larger on S2/S3) when touched
+fn touch_read(pin: int) -> int {
+    if not on_board() {
+        return 0
+    }
+    return __syscall(1027, pin)
+}
+
+# how long (microseconds) the pin stays high (or low); 0 on time-out
+fn pulse_in(pin: int, high: bool, timeout_us: int) -> int {
+    if not on_board() {
+        return 0
+    }
+    h = 0
+    if high {
+        h = 1
+    }
+    v = __syscall(1028, pin, h, timeout_us)
+    if v < 0 {
+        return 0
+    }
+    return v
+}
+
+# ---------- LED strips (WS2812 / NeoPixel) ----------
+
+# colors are 0xRRGGBB, one per LED
+fn neopixel(pin: int, colors: array[int]) -> bool {
+    n = len(colors)
+    if n == 0 {
+        return true
+    }
+    if not on_board() {
+        return true
+    }
+    p = __alloc_bytes(n * 3)
+    for i in 0..n {
+        c = colors[i]
+        __store8(p + i * 3, (c >> 8) & 255)
+        __store8(p + i * 3 + 1, (c >> 16) & 255)
+        __store8(p + i * 3 + 2, c & 255)
+    }
+    return __syscall(1029, pin, p, n * 3) == 0
+}
+
+fn rgb(r: int, g: int, b: int) -> int {
+    return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+}
+
+# ---------- bytes in and out ----------
+
+fn __bd_buf(data: array[int]) -> int {
+    n = len(data)
+    p = __alloc_bytes(n + 1)
+    for i in 0..n {
+        __store8(p + i, data[i] & 255)
+    }
+    return p
+}
+
+fn __bd_list(p: int, n: int) -> array[int] {
+    out: array[int] = []
+    for i in 0..n {
+        push(out, __load8(p + i))
+    }
+    return out
+}
+
+# ---------- I2C ----------
+# bus 0 (or 1); sda and scl pins (-1: the board's usual ones); speed in Hz
+
+fn i2c_open(bus: int, sda: int, scl: int, hz: int) -> bool {
+    if not on_board() {
+        return false
+    }
+    return __syscall(1030, bus, sda, scl, hz) == 0
+}
+
+fn i2c_write(bus: int, addr: int, data: array[int]) -> bool {
+    if not on_board() {
+        return false
+    }
+    return __syscall(1031, bus, addr, __bd_buf(data), len(data)) == 0
+}
+
+# n bytes from the device; empty on failure
+fn i2c_read(bus: int, addr: int, n: int) -> array[int] {
+    out: array[int] = []
+    if not on_board() or n <= 0 {
+        return out
+    }
+    p = __alloc_bytes(n)
+    if __syscall(1032, bus, addr, p, n) != 0 {
+        return out
+    }
+    return __bd_list(p, n)
+}
+
+# n bytes starting at register reg; empty on failure
+fn i2c_read_reg(bus: int, addr: int, reg: int, n: int) -> array[int] {
+    out: array[int] = []
+    if not on_board() or n <= 0 {
+        return out
+    }
+    w = __alloc_bytes(1)
+    __store8(w, reg & 255)
+    p = __alloc_bytes(n)
+    if __syscall(1033, bus, addr, w, 1, p, n) != 0 {
+        return out
+    }
+    return __bd_list(p, n)
+}
+
+fn i2c_write_reg(bus: int, addr: int, reg: int, value: int) -> bool {
+    return i2c_write(bus, addr, [reg & 255, value & 255])
+}
+
+# is something answering at addr?
+fn i2c_found(bus: int, addr: int) -> bool {
+    empty: array[int] = []
+    return i2c_write(bus, addr, empty)
+}
+
+# every address that answers
+fn i2c_scan(bus: int) -> array[int] {
+    out: array[int] = []
+    for a in 8..120 {
+        if i2c_found(bus, a) {
+            push(out, a)
+        }
+    }
+    return out
+}
+
+# ---------- SPI ----------
+
+fn spi_open(bus: int, sck: int, mosi: int, miso: int, hz: int) -> bool {
+    if not on_board() {
+        return false
+    }
+    return __syscall(1040, bus, sck, mosi, miso, hz) == 0
+}
+
+# sends data while reading the same number of bytes back; cs is the chip
+# select pin (-1: none), mode 0-3. Empty on failure.
+fn spi_transfer(bus: int, cs: int, data: array[int], mode: int) -> array[int] {
+    out: array[int] = []
+    n = len(data)
+    if not on_board() or n == 0 {
+        return out
+    }
+    p = __bd_buf(data)
+    if __syscall(1041, bus, cs, p, n, mode) != 0 {
+        return out
+    }
+    return __bd_list(p, n)
+}
+
+# ---------- serial ports (UART) ----------
+# port 1 or 2 (port 0 is print and input); tx and rx pins, -1: the usual ones
+
+fn uart_open(port: int, baud: int, tx: int, rx: int) -> bool {
+    if not on_board() {
+        return false
+    }
+    return __syscall(1050, port, baud, tx, rx) == 0
+}
+
+fn uart_write(port: int, s: string) -> bool {
+    if not on_board() {
+        return false
+    }
+    return __syscall(1051, port, __str_ptr(s), len(s)) == len(s)
+}
+
+# what has arrived so far (may be empty)
+fn uart_read(port: int) -> string {
+    if not on_board() {
+        return ""
+    }
+    p = __alloc_bytes(256)
+    n = __syscall(1052, port, p, 256)
+    if n <= 0 {
+        return ""
+    }
+    return __str(p, n)
+}
+
+# ---------- Wi-Fi (ESP32, ESP8266, Pico W) ----------
+# After wifi_connect, the normal network functions (web, sockets, UDP) work.
+
+fn wifi_connect(name: string, password: string, timeout_ms: int) -> bool {
+    if not on_board() {
+        return true
+    }
+    return __syscall(1060, __cstr(name), __cstr(password), timeout_ms) == 1
+}
+
+# "192.168.1.20", or "" when not connected
+fn wifi_ip() -> string {
+    if not on_board() {
+        return "127.0.0.1"
+    }
+    p = __alloc_bytes(64)
+    n = __syscall(1061, p)
+    if n <= 0 {
+        return ""
+    }
+    return __str(p, n)
+}
+
+fn wifi_off() {
+    if on_board() {
+        __syscall(1062)
+    }
+}
+
+# makes the board its own Wi-Fi network (password: 8+ letters, or "" for open)
+fn wifi_access_point(name: string, password: string) -> bool {
+    if not on_board() {
+        return true
+    }
+    return __syscall(1063, __cstr(name), __cstr(password)) == 1
+}

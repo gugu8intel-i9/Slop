@@ -1,0 +1,383 @@
+# Slop runtime for microcontrollers (ESP32, Arduino boards, any chip with a C
+# compiler). The program is turned into C (see "C output" in compiler.slop),
+# and each __syscall here goes to slop_hal() in the board's C file
+# (runtime/hal_*.c). The numbers are listed in runtime/mcu.h.
+
+fn __arm() -> bool {
+    return true
+}
+
+fn __os_name() -> string {
+    return "mcu"
+}
+
+# memory comes from the board: three blocks (one per bucket: the two
+# call-depth buckets and the long-lived one) when it gives them, else one
+# block split a quarter, a quarter and a half
+fn __rt_init() {
+    split = __syscall(1007, 1) <= 0
+    base = (__syscall(1006, 0) + 15) / 16 * 16
+    size = __syscall(1007, 0) / 64 * 64 - 64
+    q = size / 4
+    # no lists here: memory is not ready yet
+    for b in 0..3 {
+        start = base + q * b
+        end = start + q
+        if b == 2 {
+            end = base + size
+        }
+        if not split {
+            # the board's block k goes to bucket (k + 2) % 3: the biggest to the long-lived one
+            k = (b + 1) % 3
+            start = (__syscall(1006, k) + 15) / 16 * 16
+            end = start + __syscall(1007, k) / 64 * 64 - 64
+        }
+        __store64(__data() + 16 + b * 8, start)
+        __store64(__data() + 40 + b * 8, end)
+        __store64(__data() + 64 + b * 8, end)
+    }
+}
+
+fn __os_reserve(size: int) -> int {
+    return 0
+}
+
+fn __os_alloc(size: int) -> int {
+    return __syscall(1099, size)
+}
+
+fn __os_release(p: int, size: int) {
+    __syscall(1098, p)
+}
+
+fn __os_commit_on_grow() -> bool {
+    return false
+}
+
+fn __grow(b: int, need: int) {
+    __eprint("Slop: out of memory")
+    __os_exit(1)
+}
+
+fn __os_write(fd: int, p: int, n: int) -> int {
+    return __syscall(1000, fd, p, n)
+}
+
+fn __os_read(fd: int, p: int, n: int) -> int {
+    return __syscall(1001, fd, p, n)
+}
+
+fn __os_open_read(path: int) -> int {
+    return __syscall(1009, path, 0)
+}
+
+fn __os_open_write(path: int) -> int {
+    return __syscall(1009, path, 1)
+}
+
+fn __os_close(fd: int) {
+    __syscall(1010, fd)
+}
+
+fn __os_size(fd: int) -> int {
+    return __syscall(1011, fd)
+}
+
+fn __os_exit(code: int) {
+    __syscall(1002, code)
+}
+
+# ---------- threads: one at a time here ----------
+fn __os_thread_start(block: int, entry: int) -> bool {
+    return false
+}
+
+fn __os_thread_join(block: int) {
+}
+
+fn __os_wait(p: int, v: int) {
+}
+
+fn __os_wake(p: int) {
+}
+
+fn __os_thread_release(block: int) {
+}
+
+fn __thread_exit() {
+    __os_exit(0)
+}
+
+fn __cpu_count() -> int {
+    return 1
+}
+
+fn __os_remove(path: int) {
+    __syscall(1012, path)
+}
+
+fn __make_executable(path: string) {
+}
+
+fn __make_dir(path: string) -> bool {
+    return __syscall(1019, __cstr(path)) == 0
+}
+
+fn __program_path() -> string {
+    return ""
+}
+
+fn __env(name: string) -> string {
+    return ""
+}
+
+fn __args() -> array[string] {
+    out: array[string] = []
+    push(out, "slop")
+    return out
+}
+
+fn __exec(path: string, args: array[string]) {
+    __eprint("cannot run " + path + " here")
+    __os_exit(127)
+}
+
+fn __run(path: string, args: array[string]) -> string {
+    __last_status = 127
+    return ""
+}
+
+fn __clock_ns() -> int {
+    return __syscall(1003)
+}
+
+fn __time_unix() -> int {
+    return __syscall(1004)
+}
+
+fn __random_text(n: int) -> string {
+    p = __alloc_bytes(n)
+    __syscall(1008, p, n)
+    return __str(p, n)
+}
+
+fn __sleep_ms(ms: int) {
+    __syscall(1005, ms * 1000)
+}
+
+# ---------- network (Wi-Fi boards); addresses use the Linux layout ----------
+fn __af6() -> int {
+    return 10
+}
+
+fn __sa_init(a: int, v6: bool) {
+    __memzero(a, 28)
+    if v6 {
+        __store8(a, 10)
+    } else {
+        __store8(a, 2)
+    }
+}
+
+fn __sa_is6(a: int) -> bool {
+    return __load8(a) == 10
+}
+
+fn __bound_socket(kind: int, port: int) -> int {
+    fd = __syscall(1070, 2, kind)
+    if fd < 0 {
+        return -1
+    }
+    a = __alloc_bytes(32)
+    __sa_init(a, false)
+    __store8(a + 2, port / 256)
+    __store8(a + 3, port % 256)
+    if __syscall(1072, fd, a, 16) >= 0 {
+        return fd
+    }
+    __os_close(fd)
+    return -1
+}
+
+fn __socket_listen(port: int) -> int {
+    fd = __bound_socket(1, port)
+    if fd < 0 {
+        return -1
+    }
+    if __syscall(1073, fd, 16) < 0 {
+        __os_close(fd)
+        return -1
+    }
+    return fd
+}
+
+fn __udp_open(port: int) -> int {
+    return __bound_socket(2, port)
+}
+
+fn __socket_is6(fd: int) -> bool {
+    return false
+}
+
+fn __sendto(fd: int, data: string, a: int, n: int) -> bool {
+    return __syscall(1077, fd, __str_ptr(data), len(data), a, n) >= 0
+}
+
+fn __recvfrom(fd: int, buf: int, n: int, a: int) -> int {
+    return __syscall(1078, fd, buf, n, a)
+}
+
+fn __socket_accept(fd: int) -> int {
+    __flush()
+    return __syscall(1074, fd)
+}
+
+fn __socket_read(fd: int) -> string {
+    p = __alloc_bytes(2048)
+    r = __os_read(fd, p, 2048)
+    if r <= 0 {
+        return ""
+    }
+    return __str(p, r)
+}
+
+fn __socket_write(fd: int, s: string) {
+    p = __str_ptr(s)
+    n = len(s)
+    while n > 0 {
+        w = __syscall(1076, fd, p, n)
+        if w <= 0 {
+            return
+        }
+        p += w
+        n -= w
+    }
+}
+
+fn __socket_connect(ip: string, port: int) -> int {
+    a = __alloc_bytes(32)
+    n = __sockaddr(a, ip, port, false)
+    if n == 0 {
+        return -1
+    }
+    fam = 2
+    if n == 28 {
+        fam = 10
+    }
+    fd = __syscall(1070, fam, 1)
+    if fd < 0 {
+        return -1
+    }
+    if __syscall(1075, fd, a, n) < 0 {
+        __os_close(fd)
+        return -1
+    }
+    return fd
+}
+
+fn __windows_roots() -> array[string] {
+    out: array[string] = []
+    return out
+}
+
+fn __resolve(host: string) -> string {
+    buf = __alloc_bytes(64)
+    n = __syscall(1084, __cstr(host), buf)
+    if n <= 0 {
+        return ""
+    }
+    return __str(buf, n)
+}
+
+fn __socket_close(fd: int) {
+    __os_close(fd)
+}
+
+fn __dl_open(name: string) -> int {
+    return 0
+}
+
+fn __dl_load(file: string) -> int {
+    return 0
+}
+
+fn __dl_sym(lib: int, name: string) -> int {
+    return 0
+}
+
+fn __gpu_thread_ok() -> bool {
+    return false
+}
+
+# a poller is a list of watched sockets: [count, fd, once, fd, once, ...]
+fn __poller_new() -> int {
+    p = __os_alloc(8 + 64 * 16)
+    if p == 0 {
+        return -1
+    }
+    __memzero(p, 8 + 64 * 16)
+    return p
+}
+
+fn __poller_watch(p: int, fd: int, once: bool) -> bool {
+    flag = 1
+    if once {
+        flag = 2
+    }
+    n = __load64(p)
+    for i in 0..n {
+        if __load64(p + 8 + i * 16) == fd {
+            __store64(p + 16 + i * 16, flag)
+            return true
+        }
+    }
+    if n >= 64 {
+        return false
+    }
+    __store64(p + 8 + n * 16, fd)
+    __store64(p + 16 + n * 16, flag)
+    __store64(p, n + 1)
+    return true
+}
+
+fn __poller_wait(p: int, out: int, max: int, ms: int) -> int {
+    n = __load64(p)
+    fds = __alloc_bytes(8 * 64 + 8)
+    k = 0
+    for i in 0..n {
+        if __load64(p + 16 + i * 16) != 0 {
+            __store64(fds + k * 8, __load64(p + 8 + i * 16))
+            k += 1
+        }
+    }
+    got = __syscall(1083, fds, k, ms, out, max)
+    if got < 0 {
+        return 0
+    }
+    # a socket watched once stops being watched when it fires
+    for j in 0..got {
+        fd = __load64(out + j * 8)
+        for i in 0..n {
+            if __load64(p + 8 + i * 16) == fd and __load64(p + 16 + i * 16) == 2 {
+                __store64(p + 16 + i * 16, 0)
+            }
+        }
+    }
+    return got
+}
+
+fn __socket_timeout(fd: int, ms: int) {
+    __syscall(1080, fd, ms)
+}
+
+fn __socket_nodelay(fd: int) {
+    __syscall(1081, fd)
+}
+
+fn __socket_shutdown(fd: int) {
+    __syscall(1079, fd)
+}
+
+fn __socket_ready(fd: int, ms: int) -> bool {
+    return __syscall(1082, fd, ms) > 0
+}

@@ -1,0 +1,14 @@
+// Made by the Slop compiler. The program is in slop_program.c, the board
+// code in slop_hal.cpp. It runs once, from setup(); a Slop "while true"
+// loop keeps it going.
+extern "C" int slop_main(void);
+extern "C" void slop_arduino_begin(void);
+
+void setup() {
+    slop_arduino_begin();
+    slop_main();
+}
+
+void loop() {
+    delay(1000);
+}

@@ -2269,6 +2269,11 @@ fn e_frame_epilogue() {
 
 # ---------- bulk memory: rdi = destination, rsi = source, rcx = byte count ----------
 fn e_memcpy() {
+    if g_mcu > 0 {
+        # hvc #1: the C output calls the C library's memmove
+        a32(3556769826)
+        return
+    }
     if arm() {
         a32(4043317311)
         a32(1409286144 + 5 * 32 + 3)
@@ -2335,6 +2340,11 @@ fn e_axpy() {
 }
 
 fn e_memzero() {
+    if g_mcu > 0 {
+        # hvc #2: memset
+        a32(3556769858)
+        return
+    }
     if arm() {
         a32(4043317311)
         a32(1409286144 + 4 * 32 + 3)
@@ -5217,6 +5227,17 @@ fn gen_intrinsic(name: string, n: int) -> string {
     for sz in sizes {
         if name == "__load" + sz or name == "unsafe_load" + sz or (sz == "32" and name == "mmio_read32") {
             e_pop(0)
+            if g_mcu > 0 and (sz == "16" or sz == "32") {
+                # C output: hvc #3/#4 any-address loads, hvc #7 a device register
+                if name == "mmio_read32" {
+                    a32(3556770018)
+                } else if sz == "16" {
+                    a32(3556769890)
+                } else {
+                    a32(3556769922)
+                }
+                return "int"
+            }
             e_load_sized(to_int(sz) / 8)
             if name == "mmio_read32" {
                 e_cpu(1)
@@ -5226,6 +5247,17 @@ fn gen_intrinsic(name: string, n: int) -> string {
         if name == "__store" + sz or name == "unsafe_store" + sz or (sz == "32" and name == "mmio_write32") {
             e_pop(0)
             e_pop(1)
+            if g_mcu > 0 and (sz == "16" or sz == "32") {
+                # hvc #5/#6 any-address stores, hvc #8 a device register
+                if name == "mmio_write32" {
+                    a32(3556770050)
+                } else if sz == "16" {
+                    a32(3556769954)
+                } else {
+                    a32(3556769986)
+                }
+                return "void"
+            }
             e_store_sized(to_int(sz) / 8)
             if name == "mmio_write32" {
                 e_cpu(1)
@@ -5254,6 +5286,11 @@ fn gen_intrinsic(name: string, n: int) -> string {
         return "int"
     }
     if name == "__arch" {
+        if g_mcu > 0 {
+            # C output for a microcontroller
+            e_mov_imm(0, 3)
+            return "int"
+        }
         e_mov_imm(0, g_arch)
         return "int"
     }
@@ -5724,6 +5761,9 @@ fn gen_join(pre: string) -> string {
 
 # pos is at '('. pre is the type of an argument already pushed (pipes and methods), or ""
 fn gen_call(name: string, pre: string) -> string {
+    if name == "wifi_connect" or name == "wifi_access_point" {
+        g_mcu_wifi = true
+    }
     if pre == "" and g_inline_ok and g_inline_depth < g_inline_max and g_self_lbl >= 0 and name == g_self_name and find_local(name) < 0 {
         return gen_inline_self(false)
     }
@@ -10259,7 +10299,9 @@ fn compile_top(label: int) {
 # ============================================================================
 # program entry and the executable file
 # ============================================================================
-# targets (all x86-64): 1 Linux (ELF), 2 macOS (Mach-O), 3 Windows (PE)
+# targets (all x86-64): 1 Linux (ELF), 2 macOS (Mach-O), 3 Windows (PE).
+# Microcontroller targets (c, esp32, arduino, bare) build Linux ARM64 code and
+# turn it into C (g_mcu > 0; see "C output").
 let g_target: int = 1
 let g_imp_name: array[string] = []
 let g_out: array[int] = []
@@ -10275,6 +10317,10 @@ fn target_name(t: int) -> string {
 }
 
 fn runtime_source() -> string {
+    if g_mcu > 0 {
+        let mo = embed("runtime/mcu.slop") + embed("runtime/blas.slop") + embed("runtime/cpu_mcu.slop") + embed("runtime/ram_mcu.slop") + embed("runtime/gpu_raw.slop") + embed("runtime/vulkan.slop") + embed("runtime/opencl.slop") + embed("runtime/npu_openvino.slop") + embed("runtime/npu_onnx.slop")
+        return embed("runtime/core.slop") + embed("runtime/numbers.slop") + embed("runtime/math.slop") + mo
+    }
     let os = embed("runtime/linux.slop")
     if g_target == 2 {
         os = embed("runtime/macos.slop")
@@ -10459,7 +10505,7 @@ fn use_lines(src: string) -> array[string] {
 
 # the standard library: modules built into slop itself
 fn std_modules() -> array[string] {
-    return ["crypto", "csv", "files", "lists", "math", "matrix", "npu", "random", "strings", "testing", "time", "tls", "http2", "web", "cpu", "ram", "gpu", "render"]
+    return ["crypto", "csv", "files", "lists", "math", "matrix", "npu", "random", "strings", "testing", "time", "tls", "http2", "web", "cpu", "ram", "gpu", "render", "board", "sensors"]
 }
 
 fn std_source(name: string) -> string {
@@ -10498,6 +10544,12 @@ fn std_source(name: string) -> string {
     }
     if name == "npu" {
         return embed("std/npu.slop")
+    }
+    if name == "board" {
+        return embed("std/board.slop")
+    }
+    if name == "sensors" {
+        return embed("std/sensors.slop")
     }
     if name == "matrix" {
         return embed("std/matrix.slop")
@@ -11570,7 +11622,1424 @@ fn no_ints() -> array[int] {
     return none
 }
 
+# ============================================================================
+# C output (--target c, esp32, arduino): the program is built for ARM64 with
+# the microcontroller runtime (runtime/mcu.slop), then each ARM64 instruction
+# becomes a line of plain C. Any C compiler (ESP-IDF, Arduino, arm-none-eabi,
+# riscv, gcc, clang) can then build it for its chip. Registers are 64-bit C
+# variables, jumps are gotos, and calls keep return places as label addresses
+# (the GNU C "&&label" extension, which gcc and clang have).
+# ============================================================================
+let g_mcu: int = 0
+# the program turns Wi-Fi on (else the board build leaves Wi-Fi out)
+let g_mcu_wifi: bool = false
+let g_cx_lbl: array[int] = []
+let g_cx_fx: array[int] = []
+let g_cx_fk: int = 0
+let g_cx_bad: array[string] = []
+let g_cx_unk: bool = false
+
+fn cx_unk() -> string {
+    g_cx_unk = true
+    return ""
+}
+
+# the add right after an adrp that was made whole
+fn cx_after_adrp(pc: int) -> bool {
+    if pc < 4 {
+        return false
+    }
+    let f = g_cx_fx[pc / 4 - 1]
+    if f < 0 {
+        return false
+    }
+    let k = g_fx_kind[f]
+    return k == 12 or k == 13
+}
+
+fn cx_bits(w: int, lo: int, n: int) -> int {
+    return (w >> lo) & ((1 << n) - 1)
+}
+
+fn cx_sx(v: int, n: int) -> int {
+    if v >= (1 << (n - 1)) {
+        return v - (1 << n)
+    }
+    return v
+}
+
+fn cx_hexd(v: int) -> string {
+    let d = "0123456789abcdef"
+    return slice(d, v, v + 1)
+}
+
+fn cx_hex32(v: int) -> string {
+    let s = ""
+    for k in 0..8 {
+        s = cx_hexd(v & 15) + s
+        v = v >> 4
+    }
+    return s
+}
+
+# a 64-bit constant as C
+fn cx_lit(v: int) -> string {
+    if v >= 0 and v < 1000000 {
+        return int_to_string(v) + "u"
+    }
+    return "0x" + cx_hex32((v >> 32) & 4294967295) + cx_hex32(v & 4294967295) + "ull"
+}
+
+fn cx_ones(n: int) -> int {
+    if n >= 64 {
+        return -1
+    }
+    return (1 << n) - 1
+}
+
+fn cx_l(pc: int) -> string {
+    return "L" + int_to_string(pc)
+}
+
+fn cx_la(pc: int) -> string {
+    return "(u64)(uintptr_t)&&L" + int_to_string(pc)
+}
+
+# register n as a value: 31 is zero (or sp when sp is set)
+fn cx_r(n: int, sf: int) -> string {
+    if n == 31 {
+        return "0u"
+    }
+    if sf == 1 {
+        return "x" + int_to_string(n)
+    }
+    return "W(x" + int_to_string(n) + ")"
+}
+
+fn cx_rs(n: int, sf: int) -> string {
+    if n == 31 {
+        if sf == 1 {
+            return "sp"
+        }
+        return "W(sp)"
+    }
+    return cx_r(n, sf)
+}
+
+fn cx_set(d: int, sf: int, e: string) -> string {
+    if d == 31 {
+        return ""
+    }
+    if sf == 1 {
+        return "x" + int_to_string(d) + "=" + e + ";"
+    }
+    return "x" + int_to_string(d) + "=W(" + e + ");"
+}
+
+fn cx_setsp(d: int, sf: int, e: string) -> string {
+    if d == 31 {
+        if sf == 1 {
+            return "sp=" + e + ";"
+        }
+        return "sp=W(" + e + ");"
+    }
+    return cx_set(d, sf, e)
+}
+
+fn cx_v(n: int) -> string {
+    return "v" + int_to_string(n)
+}
+
+# shifted register operand
+fn cx_shift(v: string, kind: int, amt: int, sf: int) -> string {
+    if amt == 0 {
+        return v
+    }
+    let a = int_to_string(amt)
+    if sf == 1 {
+        if kind == 0 {
+            return "(" + v + "<<" + a + ")"
+        }
+        if kind == 1 {
+            return "(" + v + ">>" + a + ")"
+        }
+        if kind == 2 {
+            return "ASR64(" + v + "," + a + ")"
+        }
+        return "ROR64(" + v + "," + a + ")"
+    }
+    if kind == 0 {
+        return "W(" + v + "<<" + a + ")"
+    }
+    if kind == 1 {
+        return "(" + v + ">>" + a + ")"
+    }
+    if kind == 2 {
+        return "ASR32(" + v + "," + a + ")"
+    }
+    return "ROR32(" + v + "," + a + ")"
+}
+
+# extended register operand (add/sub extended)
+fn cx_ext(m: int, opt: int, amt: int) -> string {
+    let x = cx_r(m, 1)
+    let e = x
+    if opt == 0 {
+        e = "(u64)(uint8_t)" + x
+    } else if opt == 1 {
+        e = "(u64)(uint16_t)" + x
+    } else if opt == 2 {
+        e = "(u64)(uint32_t)" + x
+    } else if opt == 4 {
+        e = "(u64)(int8_t)" + x
+    } else if opt == 5 {
+        e = "(u64)(int16_t)" + x
+    } else if opt == 6 {
+        e = "(u64)(int32_t)" + x
+    }
+    if amt == 0 {
+        return e
+    }
+    return "(" + e + "<<" + int_to_string(amt) + ")"
+}
+
+# condition cc from the flags, with the flag source known when it can be
+fn cx_cond(cc: int) -> string {
+    if cc == 14 or cc == 15 {
+        return "1"
+    }
+    let k = g_cx_fk
+    if k == 1 or k == 2 {
+        let a = "fa"
+        let b = "fb"
+        let sa = "(i64)fa"
+        let sb = "(i64)fb"
+        let r = "(i64)(fa-fb)"
+        if k == 2 {
+            a = "W(fa)"
+            b = "W(fb)"
+            sa = "(int32_t)fa"
+            sb = "(int32_t)fb"
+            r = "(int32_t)(fa-fb)"
+        }
+        let ops = ["==", "!=", ">=", "<", "", "", "", "", ">", "<="]
+        if cc < 4 or cc == 8 or cc == 9 {
+            return a + ops[cc] + b
+        }
+        if cc == 4 {
+            return r + "<0"
+        }
+        if cc == 5 {
+            return r + ">=0"
+        }
+        let sops = [">=", "<", ">", "<="]
+        if cc >= 10 {
+            return sa + sops[cc - 10] + sb
+        }
+    }
+    if k == 7 or k == 8 {
+        let a = "F64(fa)"
+        let b = "F64(fb)"
+        if k == 8 {
+            a = "F32(fa)"
+            b = "F32(fb)"
+        }
+        let t = [a + "==" + b, "!(" + a + "==" + b + ")", "!(" + a + "<" + b + ")", a + "<" + b, a + "<" + b, "!(" + a + "<" + b + ")", "(" + a + "!=" + a + "||" + b + "!=" + b + ")", "!(" + a + "!=" + a + "||" + b + "!=" + b + ")", "!(" + a + "<=" + b + ")", a + "<=" + b, a + ">=" + b, "!(" + a + ">=" + b + ")", a + ">" + b, "!(" + a + ">" + b + ")"]
+        return t[cc]
+    }
+    if k == 5 or k == 6 {
+        let s = "(i64)fa"
+        if k == 6 {
+            s = "(int32_t)fa"
+        }
+        let t = [s + "==0", s + "!=0", "0", "1", s + "<0", s + ">=0", "0", "1", "0", "1", s + ">=0", s + "<0", s + ">0", s + "<=0"]
+        return t[cc]
+    }
+    return "slop_cc(fk,fa,fb," + int_to_string(cc) + ")"
+}
+
+fn cx_flags(kind: int, a: string, b: string) -> string {
+    g_cx_fk = kind
+    return "fa=" + a + ";fb=" + b + ";fk=" + int_to_string(kind) + ";"
+}
+
+# logical immediate (DecodeBitMasks)
+fn cx_bitmask(nbit: int, imms: int, immr: int, sf: int) -> int {
+    let v = nbit * 64 + (63 - imms)
+    let len = -1
+    for i in 0..7 {
+        if ((v >> i) & 1) == 1 {
+            len = i
+        }
+    }
+    if len < 1 {
+        return 0
+    }
+    let size = 1 << len
+    let lv = size - 1
+    let s = imms & lv
+    let r = immr & lv
+    let welem = cx_ones(s + 1)
+    let m = welem
+    if r > 0 {
+        m = ((welem >> r) | (welem << (size - r))) & cx_ones(size)
+    }
+    let e = size
+    while e < 64 {
+        m = m | (m << e)
+        e = e * 2
+    }
+    if sf == 0 {
+        m = m & 4294967295
+    }
+    return m
+}
+
+fn cx_mem_t(size: int) -> string {
+    let t = ["M8", "M16", "M32", "M64"]
+    return t[size]
+}
+
+# integer load or store of rt at address expression a
+fn cx_ldst_int(size: int, opc: int, rt: int, a: string) -> string {
+    let m = cx_mem_t(size) + "(" + a + ")"
+    if opc == 0 {
+        if rt == 31 {
+            return m + "=0;"
+        }
+        if size == 3 {
+            return m + "=x" + int_to_string(rt) + ";"
+        }
+        let ct = ["(uint8_t)", "(uint16_t)", "(uint32_t)"]
+        return m + "=" + ct[size] + "x" + int_to_string(rt) + ";"
+    }
+    if opc == 1 {
+        return cx_set(rt, 1, "(u64)" + m)
+    }
+    if size == 3 {
+        # prfm
+        return ""
+    }
+    let st = ["(int8_t)", "(int16_t)", "(int32_t)", "(i64)"]
+    if opc == 2 {
+        return cx_set(rt, 1, "(u64)(i64)" + st[size] + m)
+    }
+    return cx_set(rt, 0, "(uint32_t)" + st[size] + m)
+}
+
+# FP/SIMD load or store; size 0-3 b/h/s/d, 4 q
+fn cx_ldst_fp(size: int, load: bool, rt: int, a: string) -> string {
+    let v = cx_v(rt)
+    if size == 4 {
+        if load {
+            return "{u64 q_=" + a + ";" + v + "=M64(q_);vh" + int_to_string(rt) + "=M64(q_+8);}"
+        }
+        return "{u64 q_=" + a + ";M64(q_)=" + v + ";M64(q_+8)=vh" + int_to_string(rt) + ";}"
+    }
+    let m = cx_mem_t(size) + "(" + a + ")"
+    if load {
+        return v + "=(u64)" + m + ";"
+    }
+    let ct = ["(uint8_t)", "(uint16_t)", "(uint32_t)", ""]
+    return m + "=" + ct[size] + v + ";"
+}
+
+fn cx_loadstore(pc: int, w: int) -> string {
+    let size = cx_bits(w, 30, 2)
+    let vbit = cx_bits(w, 26, 1)
+    let opc = cx_bits(w, 22, 2)
+    let n = cx_bits(w, 5, 5)
+    let rt = cx_bits(w, 0, 5)
+    let base = cx_rs(n, 1)
+    let fsize = size
+    let fload = (opc & 1) == 1
+    if vbit == 1 and opc >= 2 {
+        fsize = 4
+    }
+    let scale = size
+    if vbit == 1 {
+        scale = fsize
+    }
+    # unsigned offset
+    if cx_bits(w, 27, 3) == 7 and cx_bits(w, 24, 2) == 1 {
+        let off = cx_bits(w, 10, 12) << scale
+        let a = "(" + base + "+" + int_to_string(off) + ")"
+        if off == 0 {
+            a = base
+        }
+        if vbit == 1 {
+            return cx_ldst_fp(fsize, fload, rt, a)
+        }
+        return cx_ldst_int(size, opc, rt, a)
+    }
+    if cx_bits(w, 27, 3) == 7 and cx_bits(w, 24, 2) == 0 {
+        if cx_bits(w, 21, 1) == 0 {
+            let off = cx_sx(cx_bits(w, 12, 9), 9)
+            let mode = cx_bits(w, 10, 2)
+            if mode == 2 {
+                return cx_unk()
+            }
+            let a = "(" + base + "+(u64)(" + int_to_string(off) + "))"
+            let pre = ""
+            let post = ""
+            let nb = "x" + int_to_string(n)
+            if n == 31 {
+                nb = "sp"
+            }
+            if mode == 3 {
+                pre = nb + "+=(u64)(" + int_to_string(off) + ");"
+                a = nb
+            }
+            if mode == 1 {
+                a = nb
+                post = nb + "+=(u64)(" + int_to_string(off) + ");"
+            }
+            let body = ""
+            if vbit == 1 {
+                body = cx_ldst_fp(fsize, fload, rt, a)
+            } else {
+                body = cx_ldst_int(size, opc, rt, a)
+            }
+            # loading the base register itself with write-back is not used
+            return pre + body + post
+        }
+        if cx_bits(w, 10, 2) == 2 {
+            let m = cx_bits(w, 16, 5)
+            let opt = cx_bits(w, 13, 3)
+            let s = cx_bits(w, 12, 1)
+            let amt = 0
+            if s == 1 {
+                amt = scale
+            }
+            let a = "(" + base + "+" + cx_ext(m, opt, amt) + ")"
+            if vbit == 1 {
+                return cx_ldst_fp(fsize, fload, rt, a)
+            }
+            return cx_ldst_int(size, opc, rt, a)
+        }
+        # atomics (LSE)
+        if cx_bits(w, 10, 2) == 0 and vbit == 0 {
+            let s = cx_bits(w, 16, 5)
+            let o3 = cx_bits(w, 15, 1)
+            let op = cx_bits(w, 12, 3)
+            let mt = cx_mem_t(size) + "(a_)"
+            let sv = cx_r(s, 1)
+            let nv = ""
+            if o3 == 1 and op == 0 {
+                nv = sv
+            } else if o3 == 0 {
+                let ops = ["o_+" + sv, "o_&~" + sv, "o_^" + sv, "o_|" + sv]
+                if op < 4 {
+                    nv = ops[op]
+                }
+            }
+            if nv == "" {
+                return cx_unk()
+            }
+            return "{u64 a_=" + base + ";u64 o_=" + mt + ";" + mt + "=" + nv + ";" + cx_set(rt, 1, "o_") + "}"
+        }
+    }
+    return cx_unk()
+}
+
+fn cx_pair(pc: int, w: int) -> string {
+    let opc = cx_bits(w, 30, 2)
+    let vbit = cx_bits(w, 26, 1)
+    let mode = cx_bits(w, 23, 2)
+    let load = cx_bits(w, 22, 1) == 1
+    let imm = cx_sx(cx_bits(w, 15, 7), 7)
+    let t2 = cx_bits(w, 10, 5)
+    let n = cx_bits(w, 5, 5)
+    let t = cx_bits(w, 0, 5)
+    let scale = 2
+    if vbit == 1 {
+        scale = 2 + opc
+    } else if opc == 2 {
+        scale = 3
+    }
+    let off = imm * (1 << scale)
+    let nb = "x" + int_to_string(n)
+    if n == 31 {
+        nb = "sp"
+    }
+    let o = "(u64)(" + int_to_string(off) + ")"
+    let a = "a_"
+    let pre = "{u64 a_=" + nb + "+" + o + ";"
+    let post = "}"
+    if mode == 1 {
+        pre = "{u64 a_=" + nb + ";"
+        post = nb + "+=" + o + ";}"
+    } else if mode == 3 {
+        pre = "{" + nb + "+=" + o + ";u64 a_=" + nb + ";"
+    }
+    let step = int_to_string(1 << scale)
+    let body = ""
+    if vbit == 1 {
+        let fs = 2 + opc
+        body = cx_ldst_fp(fs, load, t, "a_") + cx_ldst_fp(fs, load, t2, "a_+" + step)
+    } else {
+        let size = 2
+        let lop = 1
+        if opc == 2 {
+            size = 3
+        }
+        if opc == 1 {
+            lop = 2
+        }
+        if load {
+            # both loads read memory before either register changes
+            let mt = cx_mem_t(size)
+            let ea = mt + "(a_)"
+            let eb = mt + "(a_+" + step + ")"
+            if opc == 1 {
+                ea = "(u64)(i64)(int32_t)" + ea
+                eb = "(u64)(i64)(int32_t)" + eb
+            }
+            body = "u64 p_=" + ea + ";u64 q_=" + eb + ";" + cx_set(t, 1, "p_") + cx_set(t2, 1, "q_")
+        } else {
+            body = cx_ldst_int(size, 0, t, "a_") + cx_ldst_int(size, 0, t2, "a_+" + step)
+        }
+    }
+    return pre + body + post
+}
+
+# data processing, immediate
+fn cx_dp_imm(pc: int, w: int) -> string {
+    let sf = cx_bits(w, 31, 1)
+    let d = cx_bits(w, 0, 5)
+    let n = cx_bits(w, 5, 5)
+    let op = cx_bits(w, 23, 6)
+    # adr / adrp
+    if cx_bits(w, 24, 5) == 16 {
+        let fx = g_cx_fx[pc / 4]
+        if fx >= 0 {
+            return cx_set(d, 1, cx_fx_addr(fx))
+        }
+        if cx_bits(w, 31, 1) == 0 {
+            let imm = cx_sx(cx_bits(w, 5, 19) * 4 + cx_bits(w, 29, 2), 21)
+            let t = pc + imm
+            if t >= 0 and t < g_code_len {
+                return cx_set(d, 1, cx_la(t))
+            }
+        }
+        return cx_unk()
+    }
+    # add/sub immediate
+    if cx_bits(w, 24, 5) == 17 {
+        if cx_after_adrp(pc) {
+            # the low half of an address already made whole by adrp
+            return ""
+        }
+        let sub = cx_bits(w, 30, 1)
+        let s = cx_bits(w, 29, 1)
+        let imm = cx_bits(w, 10, 12)
+        if cx_bits(w, 22, 1) == 1 {
+            imm = imm * 4096
+        }
+        let a = cx_rs(n, sf)
+        let b = int_to_string(imm) + "u"
+        let e = ""
+        if sub == 1 {
+            e = "(" + a + "-" + b + ")"
+        } else {
+            e = "(" + a + "+" + b + ")"
+        }
+        if s == 1 {
+            let k = 1
+            if sub == 0 {
+                k = 3
+            }
+            if sf == 0 {
+                k += 1
+            }
+            return cx_flags(k, a, b) + cx_set(d, sf, e)
+        }
+        return cx_setsp(d, sf, e)
+    }
+    # logical immediate
+    if cx_bits(w, 23, 6) == 36 {
+        let opc = cx_bits(w, 29, 2)
+        let m = cx_bitmask(cx_bits(w, 22, 1), cx_bits(w, 10, 6), cx_bits(w, 16, 6), sf)
+        let a = cx_r(n, sf)
+        let ops = ["&", "|", "^", "&"]
+        let e = "(" + a + ops[opc] + cx_lit(m) + ")"
+        if opc == 3 {
+            return "fa=W" + int_to_string(32 + sf * 32) + e + ";fb=0;fk=" + int_to_string(6 - sf) + ";" + set_fk(6 - sf) + cx_set(d, sf, "fa")
+        }
+        return cx_setsp(d, sf, e)
+    }
+    # move wide
+    if cx_bits(w, 23, 6) == 37 {
+        let opc = cx_bits(w, 29, 2)
+        let hw = cx_bits(w, 21, 2)
+        let imm = cx_bits(w, 5, 16)
+        let v = imm << (hw * 16)
+        if opc == 0 {
+            let r = -1 - v
+            if sf == 0 {
+                r = r & 4294967295
+            }
+            return cx_set(d, 1, cx_lit(r))
+        }
+        if opc == 2 {
+            return cx_set(d, 1, cx_lit(v))
+        }
+        if opc == 3 {
+            let keep = -1 - (65535 << (hw * 16))
+            return cx_set(d, sf, "((x" + int_to_string(d) + "&" + cx_lit(keep) + ")|" + cx_lit(v) + ")")
+        }
+        return cx_unk()
+    }
+    # bitfield
+    if cx_bits(w, 23, 6) == 38 {
+        let opc = cx_bits(w, 29, 2)
+        let r = cx_bits(w, 16, 6)
+        let s = cx_bits(w, 10, 6)
+        let bw = 32 + sf * 32
+        let x = cx_r(n, 1)
+        if opc == 2 {
+            # ubfm
+            if s >= r {
+                return cx_set(d, sf, "((" + x + ">>" + int_to_string(r) + ")&" + cx_lit(cx_ones(s - r + 1)) + ")")
+            }
+            return cx_set(d, sf, "((" + x + "&" + cx_lit(cx_ones(s + 1)) + ")<<" + int_to_string(bw - r) + ")")
+        }
+        if opc == 0 {
+            # sbfm: sign-extend bits r..s (or 0..s shifted up)
+            let up = 63 - s
+            if sf == 0 {
+                up = 63 - s
+            }
+            if s >= r {
+                return cx_set(d, sf, "(u64)(((i64)(" + x + "<<" + int_to_string(up) + "))>>" + int_to_string(up + r) + ")")
+            }
+            return cx_set(d, sf, "((u64)(((i64)(" + x + "<<" + int_to_string(up) + "))>>" + int_to_string(up) + ")<<" + int_to_string(bw - r) + ")")
+        }
+        if opc == 1 {
+            let dv = "x" + int_to_string(d)
+            if s >= r {
+                let mk = cx_ones(s - r + 1)
+                return cx_set(d, sf, "((" + dv + "&~" + cx_lit(mk) + ")|((" + x + ">>" + int_to_string(r) + ")&" + cx_lit(mk) + "))")
+            }
+            let lsb = bw - r
+            let mk = cx_ones(s + 1)
+            return cx_set(d, sf, "((" + dv + "&~(" + cx_lit(mk) + "<<" + int_to_string(lsb) + "))|((" + x + "&" + cx_lit(mk) + ")<<" + int_to_string(lsb) + "))")
+        }
+        return cx_unk()
+    }
+    # extr (ror by immediate)
+    if cx_bits(w, 23, 6) == 39 {
+        let m = cx_bits(w, 16, 5)
+        let lsb = cx_bits(w, 10, 6)
+        if lsb == 0 {
+            return cx_set(d, sf, cx_r(m, sf))
+        }
+        let bw = 32 + sf * 32
+        return cx_set(d, sf, "((" + cx_r(m, sf) + ">>" + int_to_string(lsb) + ")|(" + cx_r(n, 1) + "<<" + int_to_string(bw - lsb) + "))")
+    }
+    return cx_unk()
+}
+
+fn cx_target(t: int) -> string {
+    if t < 0 or t >= g_code_len {
+        return cx_unk()
+    }
+    return cx_l(t)
+}
+
+fn cx_branch(pc: int, w: int) -> string {
+    # b / bl
+    if cx_bits(w, 26, 5) == 5 {
+        let t = pc + cx_sx(cx_bits(w, 0, 26), 26) * 4
+        let l = cx_target(t)
+        if l == "" {
+            return cx_unk()
+        }
+        if cx_bits(w, 31, 1) == 1 {
+            return "x30=" + cx_la(pc + 4) + ";goto " + l + ";"
+        }
+        return "goto " + l + ";"
+    }
+    # b.cond
+    if cx_bits(w, 24, 8) == 84 {
+        let t = pc + cx_sx(cx_bits(w, 5, 19), 19) * 4
+        return "if(" + cx_cond(cx_bits(w, 0, 4)) + ")goto " + cx_target(t) + ";"
+    }
+    # cbz / cbnz
+    if cx_bits(w, 25, 6) == 26 {
+        let sf = cx_bits(w, 31, 1)
+        let t = pc + cx_sx(cx_bits(w, 5, 19), 19) * 4
+        let op = "=="
+        if cx_bits(w, 24, 1) == 1 {
+            op = "!="
+        }
+        return "if(" + cx_r(cx_bits(w, 0, 5), sf) + op + "0)goto " + cx_target(t) + ";"
+    }
+    # tbz / tbnz
+    if cx_bits(w, 25, 6) == 27 {
+        let b = cx_bits(w, 31, 1) * 32 + cx_bits(w, 19, 5)
+        let t = pc + cx_sx(cx_bits(w, 5, 14), 14) * 4
+        let op = "=="
+        if cx_bits(w, 24, 1) == 1 {
+            op = "!="
+        }
+        return "if(((" + cx_r(cx_bits(w, 0, 5), 1) + ">>" + int_to_string(b) + ")&1)" + op + "0)goto " + cx_target(t) + ";"
+    }
+    # br / blr / ret
+    if cx_bits(w, 25, 7) == 107 {
+        let opc = cx_bits(w, 21, 4)
+        let n = cx_r(cx_bits(w, 5, 5), 1)
+        if opc == 0 or opc == 2 {
+            return "goto *(void*)(uintptr_t)" + n + ";"
+        }
+        if opc == 1 {
+            return "{u64 t_=" + n + ";x30=" + cx_la(pc + 4) + ";goto *(void*)(uintptr_t)t_;}"
+        }
+        return cx_unk()
+    }
+    # bulk copy and zeroing (see e_memcpy, e_memzero): x7 destination, x6 source, x1 bytes
+    if w == 3556769826 {
+        return "memmove((void*)(uintptr_t)x7,(const void*)(uintptr_t)x6,(size_t)x1);x7+=x1;x6+=x1;x1=0;"
+    }
+    if w == 3556769858 {
+        return "memset((void*)(uintptr_t)x7,0,(size_t)x1);x7+=x1;x1=0;"
+    }
+    if w == 3556769890 {
+        return "{uint16_t t_;memcpy(&t_,(const void*)(uintptr_t)x0,2);x0=t_;}"
+    }
+    if w == 3556769922 {
+        return "{uint32_t t_;memcpy(&t_,(const void*)(uintptr_t)x0,4);x0=t_;}"
+    }
+    if w == 3556769954 {
+        return "{uint16_t t_=(uint16_t)x0;memcpy((void*)(uintptr_t)x1,&t_,2);}"
+    }
+    if w == 3556769986 {
+        return "{uint32_t t_=(uint32_t)x0;memcpy((void*)(uintptr_t)x1,&t_,4);}"
+    }
+    if w == 3556770018 {
+        return "x0=*(volatile uint32_t*)(uintptr_t)x0;"
+    }
+    if w == 3556770050 {
+        return "*(volatile uint32_t*)(uintptr_t)x1=(uint32_t)x0;"
+    }
+    # svc
+    if w == 3556769793 {
+        return "x0=slop_hal(x8,x0,x1,x2,x3,x4,x5);"
+    }
+    # hints and barriers
+    if w == 3573751839 or w == 3573751871 {
+        return ""
+    }
+    if cx_bits(w, 12, 20) == 872499 {
+        return "SLOP_FENCE();"
+    }
+    # mrs cntvct_el0 / cntfrq_el0
+    if (w & 4294967264) == 3577471040 {
+        return cx_set(w & 31, 1, "slop_cycles()")
+    }
+    if (w & 4294967264) == 3577470976 {
+        return cx_set(w & 31, 1, "slop_cycles_hz()")
+    }
+    # brk / udf
+    if cx_bits(w, 21, 11) == 1697 or w < 65536 {
+        return "slop_trap();"
+    }
+    return cx_unk()
+}
+
+# data processing, register
+fn cx_dp_reg(pc: int, w: int) -> string {
+    let sf = cx_bits(w, 31, 1)
+    let d = cx_bits(w, 0, 5)
+    let n = cx_bits(w, 5, 5)
+    let m = cx_bits(w, 16, 5)
+    # logical shifted register
+    if cx_bits(w, 24, 5) == 10 {
+        let opc = cx_bits(w, 29, 2)
+        let inv = cx_bits(w, 21, 1)
+        let b = cx_shift(cx_r(m, sf), cx_bits(w, 22, 2), cx_bits(w, 10, 6), sf)
+        if inv == 1 {
+            b = "~" + b
+        }
+        let a = cx_r(n, sf)
+        if opc == 1 and n == 31 {
+            # mov
+            return cx_set(d, sf, b)
+        }
+        let ops = ["&", "|", "^", "&"]
+        let e = "(" + a + ops[opc] + b + ")"
+        if opc == 3 {
+            return "fa=W" + int_to_string(32 + sf * 32) + e + ";fb=0;fk=" + int_to_string(6 - sf) + ";" + set_fk(6 - sf) + cx_set(d, sf, "fa")
+        }
+        return cx_set(d, sf, e)
+    }
+    # add/sub shifted or extended register
+    if cx_bits(w, 24, 5) == 11 {
+        let sub = cx_bits(w, 30, 1)
+        let s = cx_bits(w, 29, 1)
+        let a = ""
+        let b = ""
+        let ext = cx_bits(w, 21, 1) == 1
+        if ext {
+            a = cx_rs(n, sf)
+            b = cx_ext(m, cx_bits(w, 13, 3), cx_bits(w, 10, 3))
+            if sf == 0 {
+                b = "W(" + b + ")"
+            }
+        } else {
+            a = cx_r(n, sf)
+            b = cx_shift(cx_r(m, sf), cx_bits(w, 22, 2), cx_bits(w, 10, 6), sf)
+        }
+        let e = ""
+        if sub == 1 {
+            e = "(" + a + "-" + b + ")"
+        } else {
+            e = "(" + a + "+" + b + ")"
+        }
+        if s == 1 {
+            let k = 1
+            if sub == 0 {
+                k = 3
+            }
+            if sf == 0 {
+                k += 1
+            }
+            return cx_flags(k, a, b) + cx_set(d, sf, e)
+        }
+        if ext {
+            return cx_setsp(d, sf, e)
+        }
+        return cx_set(d, sf, e)
+    }
+    let top = cx_bits(w, 21, 8)
+    # adc / sbc
+    if top == 208 {
+        return cx_unk()
+    }
+    # ccmp / ccmn
+    if top == 210 {
+        let cc = cx_bits(w, 12, 4)
+        let b = cx_r(m, sf)
+        if cx_bits(w, 11, 1) == 1 {
+            b = int_to_string(m) + "u"
+        }
+        let k = 1
+        if cx_bits(w, 30, 1) == 0 {
+            k = 3
+        }
+        if sf == 0 {
+            k += 1
+        }
+        let c = cx_cond(cc)
+        g_cx_fk = 0
+        return "if(" + c + "){fa=" + cx_r(n, sf) + ";fb=" + b + ";fk=" + int_to_string(k) + ";}else{fa=" + int_to_string(cx_bits(w, 0, 4)) + "u;fk=9;}"
+    }
+    # conditional select
+    if top == 212 {
+        let c = cx_cond(cx_bits(w, 12, 4))
+        let op = cx_bits(w, 30, 1) * 2 + cx_bits(w, 10, 2)
+        let b = cx_r(m, sf)
+        if op == 1 {
+            b = "(" + b + "+1u)"
+        } else if op == 2 {
+            b = "~" + b
+        } else if op == 3 {
+            b = "(0u-" + b + ")"
+        }
+        return cx_set(d, sf, "((" + c + ")?" + cx_r(n, sf) + ":" + b + ")")
+    }
+    # 2-source and 1-source
+    if top == 214 {
+        let opc = cx_bits(w, 10, 6)
+        let a = cx_r(n, sf)
+        if cx_bits(w, 30, 1) == 1 {
+            if opc == 4 {
+                if sf == 1 {
+                    return cx_set(d, 1, "slop_clz64(" + a + ")")
+                }
+                return cx_set(d, 1, "slop_clz32(" + a + ")")
+            }
+            if opc == 0 {
+                if sf == 1 {
+                    return cx_set(d, 1, "slop_rbit64(" + a + ")")
+                }
+                return cx_set(d, 1, "slop_rbit32(" + a + ")")
+            }
+            if opc == 3 and sf == 1 {
+                return cx_set(d, 1, "slop_bswap64(" + a + ")")
+            }
+            if opc == 2 and sf == 0 {
+                return cx_set(d, 1, "slop_bswap32(" + a + ")")
+            }
+            return cx_unk()
+        }
+        let b = cx_r(m, sf)
+        let bw = int_to_string(32 + sf * 32)
+        if opc == 2 {
+            return cx_set(d, sf, "UDIV" + bw + "(" + a + "," + b + ")")
+        }
+        if opc == 3 {
+            return cx_set(d, sf, "SDIV" + bw + "(" + a + "," + b + ")")
+        }
+        let mask = "63"
+        if sf == 0 {
+            mask = "31"
+        }
+        if opc == 8 {
+            return cx_set(d, sf, "(" + a + "<<(" + b + "&" + mask + "))")
+        }
+        if opc == 9 {
+            return cx_set(d, sf, "(" + a + ">>(" + b + "&" + mask + "))")
+        }
+        if opc == 10 {
+            return cx_set(d, sf, "ASR" + bw + "(" + a + ",(" + b + "&" + mask + "))")
+        }
+        if opc == 11 {
+            return cx_set(d, sf, "ROR" + bw + "(" + a + ",(" + b + "&" + mask + "))")
+        }
+        return cx_unk()
+    }
+    # 3-source
+    if cx_bits(w, 24, 5) == 27 {
+        let op31 = cx_bits(w, 21, 3)
+        let o0 = cx_bits(w, 15, 1)
+        let ra = cx_bits(w, 10, 5)
+        let a = cx_r(n, sf)
+        let b = cx_r(m, sf)
+        let c = cx_r(ra, sf)
+        if op31 == 0 {
+            if o0 == 0 {
+                return cx_set(d, sf, "(" + c + "+" + a + "*" + b + ")")
+            }
+            return cx_set(d, sf, "(" + c + "-" + a + "*" + b + ")")
+        }
+        if op31 == 2 {
+            return cx_set(d, 1, "slop_smulh(" + cx_r(n, 1) + "," + cx_r(m, 1) + ")")
+        }
+        if op31 == 6 {
+            return cx_set(d, 1, "slop_umulh(" + cx_r(n, 1) + "," + cx_r(m, 1) + ")")
+        }
+        if op31 == 1 {
+            let p = "(u64)((i64)(int32_t)" + cx_r(n, 1) + "*(i64)(int32_t)" + cx_r(m, 1) + ")"
+            if o0 == 0 {
+                return cx_set(d, 1, "(" + cx_r(ra, 1) + "+" + p + ")")
+            }
+            return cx_set(d, 1, "(" + cx_r(ra, 1) + "-" + p + ")")
+        }
+        if op31 == 5 {
+            let p = "((u64)W(" + cx_r(n, 1) + ")*(u64)W(" + cx_r(m, 1) + "))"
+            if o0 == 0 {
+                return cx_set(d, 1, "(" + cx_r(ra, 1) + "+" + p + ")")
+            }
+            return cx_set(d, 1, "(" + cx_r(ra, 1) + "-" + p + ")")
+        }
+        return cx_unk()
+    }
+    return cx_unk()
+}
+
+fn set_fk(k: int) -> string {
+    g_cx_fk = k
+    return ""
+}
+
+# a float register as a C double or float
+fn cx_f(n: int, ty: int) -> string {
+    if ty == 1 {
+        return "F64(v" + int_to_string(n) + ")"
+    }
+    return "F32(v" + int_to_string(n) + ")"
+}
+
+fn cx_fset(d: int, ty: int, e: string) -> string {
+    if ty == 1 {
+        return "v" + int_to_string(d) + "=D2U(" + e + ");"
+    }
+    return "v" + int_to_string(d) + "=S2U(" + e + ");"
+}
+
+fn cx_fp(pc: int, w: int) -> string {
+    let d = cx_bits(w, 0, 5)
+    let n = cx_bits(w, 5, 5)
+    let m = cx_bits(w, 16, 5)
+    # 3-source
+    if cx_bits(w, 24, 5) == 31 and cx_bits(w, 30, 2) == 0 {
+        let ty = cx_bits(w, 22, 2)
+        let ra = cx_bits(w, 10, 5)
+        let neg = cx_bits(w, 21, 1)
+        let sub = cx_bits(w, 15, 1)
+        let a = cx_f(n, ty)
+        if sub == 1 {
+            a = "-" + a
+        }
+        let c = cx_f(ra, ty)
+        if neg == 1 {
+            c = "-" + c
+            a = "-(" + a + ")"
+        }
+        let f = "FMA"
+        if ty == 0 {
+            f = "FMAF"
+        }
+        return cx_fset(d, ty, f + "(" + a + "," + cx_f(m, ty) + "," + c + ")")
+    }
+    if cx_bits(w, 24, 5) != 30 or cx_bits(w, 30, 1) != 0 or cx_bits(w, 21, 1) != 1 {
+        return cx_unk()
+    }
+    let sf = cx_bits(w, 31, 1)
+    let ty = cx_bits(w, 22, 2)
+    # conversions between float and int registers
+    if cx_bits(w, 10, 6) == 0 {
+        let rm = cx_bits(w, 19, 2)
+        let op = cx_bits(w, 16, 3)
+        let x = cx_r(n, sf)
+        if rm == 0 and op == 2 {
+            let src = "(double)(i64)" + x
+            if sf == 0 {
+                src = "(double)(int32_t)" + x
+            }
+            if ty == 0 {
+                src = "(float)" + src
+            }
+            return cx_fset(d, ty, src)
+        }
+        if rm == 0 and op == 3 {
+            return cx_fset(d, ty, "(double)" + x)
+        }
+        if op == 6 and rm == 0 {
+            return cx_set(d, sf, "v" + int_to_string(n))
+        }
+        if op == 7 and rm == 0 {
+            if sf == 1 {
+                return "v" + int_to_string(d) + "=" + x + ";"
+            }
+            return "v" + int_to_string(d) + "=" + x + ";"
+        }
+        if op == 6 and rm == 1 {
+            return cx_set(d, 1, "vh" + int_to_string(n))
+        }
+        if op == 7 and rm == 1 {
+            return "vh" + int_to_string(d) + "=" + x + ";"
+        }
+        if op == 0 or op == 4 {
+            let f = cx_f(n, ty)
+            if rm == 1 {
+                f = "ceil(" + f + ")"
+            } else if rm == 2 {
+                f = "floor(" + f + ")"
+            } else if rm == 0 and op == 0 {
+                f = "rint(" + f + ")"
+            } else if rm == 0 and op == 4 {
+                f = "round(" + f + ")"
+            }
+            if sf == 1 {
+                return cx_set(d, 1, "slop_f2i64(" + f + ")")
+            }
+            return cx_set(d, 0, "slop_f2i32(" + f + ")")
+        }
+        if op == 1 and rm == 3 {
+            if sf == 1 {
+                return cx_set(d, 1, "slop_f2u64(" + cx_f(n, ty) + ")")
+            }
+            return cx_set(d, 0, "slop_f2u32(" + cx_f(n, ty) + ")")
+        }
+        return cx_unk()
+    }
+    # compare
+    if cx_bits(w, 10, 4) == 8 {
+        let b = "v" + int_to_string(m)
+        if cx_bits(w, 3, 1) == 1 {
+            b = "0u"
+        }
+        let k = 8
+        if ty == 1 {
+            k = 7
+        }
+        return cx_flags(k, "v" + int_to_string(n), b)
+    }
+    # 1-source
+    if cx_bits(w, 10, 5) == 16 {
+        let op = cx_bits(w, 15, 6)
+        let f = cx_f(n, ty)
+        if op == 0 {
+            return "v" + int_to_string(d) + "=v" + int_to_string(n) + ";"
+        }
+        let ex = ["", "fabs", "-", "sqrt", "", "", "", "", "rint", "ceil", "floor", "trunc", "round", "", "rint", "rint"]
+        if op == 4 {
+            return cx_fset(d, 0, "(float)" + f)
+        }
+        if op == 5 {
+            return cx_fset(d, 1, "(double)" + f)
+        }
+        if op < 16 and ex[op] != "" {
+            let fname = ex[op]
+            if ty == 0 and fname != "-" {
+                fname = fname + "f"
+            }
+            return cx_fset(d, ty, fname + "(" + f + ")")
+        }
+        return cx_unk()
+    }
+    # 2-source
+    if cx_bits(w, 10, 2) == 2 {
+        let op = cx_bits(w, 12, 4)
+        let a = cx_f(n, ty)
+        let b = cx_f(m, ty)
+        let ops = ["*", "/", "+", "-"]
+        if op < 4 {
+            return cx_fset(d, ty, "(" + a + ops[op] + b + ")")
+        }
+        let fns = ["slop_fmax", "slop_fmin", "fmax", "fmin"]
+        if op < 8 {
+            let f = fns[op - 4]
+            if ty == 0 {
+                f = f + "f"
+            }
+            return cx_fset(d, ty, f + "(" + a + "," + b + ")")
+        }
+        if op == 8 {
+            return cx_fset(d, ty, "-(" + a + "*" + b + ")")
+        }
+        return cx_unk()
+    }
+    # immediate
+    if cx_bits(w, 10, 3) == 4 {
+        let i8 = cx_bits(w, 13, 8)
+        let a = i8 >> 7
+        let b = (i8 >> 6) & 1
+        let cd = (i8 >> 4) & 3
+        let fr = i8 & 15
+        if ty == 1 {
+            let e = (1 - b) * 1024 + b * 255 * 4 + cd
+            return "v" + int_to_string(d) + "=" + cx_lit((a << 63) | (e << 52) | (fr << 48)) + ";"
+        }
+        let e = (1 - b) * 128 + b * 31 * 4 + cd
+        return "v" + int_to_string(d) + "=" + cx_lit((a << 31) | (e << 23) | (fr << 19)) + ";"
+    }
+    # fcsel
+    if cx_bits(w, 10, 2) == 3 {
+        return "v" + int_to_string(d) + "=(" + cx_cond(cx_bits(w, 12, 4)) + ")?v" + int_to_string(n) + ":v" + int_to_string(m) + ";"
+    }
+    return cx_unk()
+}
+
+# exclusive loads/stores (one CPU: plain loads/stores that always succeed)
+fn cx_excl(pc: int, w: int) -> string {
+    let size = cx_bits(w, 30, 2)
+    let load = cx_bits(w, 22, 1) == 1
+    let s = cx_bits(w, 16, 5)
+    let n = cx_bits(w, 5, 5)
+    let t = cx_bits(w, 0, 5)
+    let a = cx_rs(n, 1)
+    if load {
+        return cx_ldst_int(size, 1, t, a)
+    }
+    let st = cx_ldst_int(size, 0, t, a)
+    if cx_bits(w, 23, 1) == 0 {
+        st = st + cx_set(s, 0, "0u")
+    }
+    return st
+}
+
+# vector moves the compiler uses (mov v.16b / dup / movi zero)
+fn cx_simd(pc: int, w: int) -> string {
+    let d = int_to_string(cx_bits(w, 0, 5))
+    let n = int_to_string(cx_bits(w, 5, 5))
+    let m = int_to_string(cx_bits(w, 16, 5))
+    # dup vd.2d, xn
+    if (w & 4294966272) == 1309150208 {
+        return "v" + d + "=x" + n + ";vh" + d + "=x" + n + ";"
+    }
+    # fadd / fsub / fmul / fdiv / fmla on 2 doubles
+    let ops = [1314968576, 1323357184, 1851841536, 1851849728, 1314966528]
+    let sym = ["+", "-", "*", "/", "fmla"]
+    for i in 0..5 {
+        if (w & 4292934656) == ops[i] {
+            if i == 4 {
+                return "v" + d + "=D2U(FMA(F64(v" + n + "),F64(v" + m + "),F64(v" + d + ")));vh" + d + "=D2U(FMA(F64(vh" + n + "),F64(vh" + m + "),F64(vh" + d + ")));"
+            }
+            return "{u64 l_=D2U(F64(v" + n + ")" + sym[i] + "F64(v" + m + "));vh" + d + "=D2U(F64(vh" + n + ")" + sym[i] + "F64(vh" + m + "));v" + d + "=l_;}"
+        }
+    }
+    # fcvtn vd.2s, vn.2d / fcvtl vd.2d, vn.2s
+    if (w & 4294966272) == 241264640 {
+        return "v" + d + "=S2U((float)F64(v" + n + "))|(S2U((float)F64(vh" + n + "))<<32);vh" + d + "=0;"
+    }
+    if (w & 4294966272) == 241268736 {
+        return "{u64 s_=v" + n + ";v" + d + "=D2U((double)F32(s_));vh" + d + "=D2U((double)F32(s_>>32));}"
+    }
+    # orr vd.16b, vn.16b, vn.16b (mov)
+    if (w & 4292934656) == 1319115776 {
+        let d = int_to_string(cx_bits(w, 0, 5))
+        let n = int_to_string(cx_bits(w, 5, 5))
+        return "v" + d + "=v" + n + ";vh" + d + "=vh" + n + ";"
+    }
+    # movi vd.2d, #0
+    if (w & 4294967264) == 1862329344 {
+        let d = int_to_string(cx_bits(w, 0, 5))
+        return "v" + d + "=0;vh" + d + "=0;"
+    }
+    # movi dd, #0
+    if (w & 4294967264) == 788587520 {
+        return "v" + int_to_string(cx_bits(w, 0, 5)) + "=0;"
+    }
+    return cx_unk()
+}
+
+fn cx_insn(pc: int, w: int) -> string {
+    let op0 = cx_bits(w, 25, 4)
+    if op0 == 8 or op0 == 9 {
+        return cx_dp_imm(pc, w)
+    }
+    if op0 == 10 or op0 == 11 {
+        return cx_branch(pc, w)
+    }
+    if op0 == 5 or op0 == 13 {
+        return cx_dp_reg(pc, w)
+    }
+    if op0 == 15 {
+        let r = cx_fp(pc, w)
+        if r == "" {
+            return cx_simd(pc, w)
+        }
+        return r
+    }
+    if op0 == 7 {
+        let r = cx_simd(pc, w)
+        if r != "" {
+            return r
+        }
+        return cx_fp(pc, w)
+    }
+    if cx_bits(w, 24, 6) == 8 {
+        return cx_excl(pc, w)
+    }
+    if cx_bits(w, 27, 3) == 5 and cx_bits(w, 25, 1) == 0 {
+        return cx_pair(pc, w)
+    }
+    if cx_bits(w, 27, 3) == 7 {
+        return cx_loadstore(pc, w)
+    }
+    if w == 0 {
+        return "slop_trap();"
+    }
+    return cx_unk()
+}
+
+# address that a fixed-up adrp makes (fixup index fx)
+fn cx_fx_addr(fx: int) -> string {
+    let kind = g_fx_kind[fx]
+    let val = g_fx_val[fx]
+    if kind == 12 {
+        return "(u64)(uintptr_t)(slop_ro+" + int_to_string(val) + ")"
+    }
+    if kind == 13 {
+        return "(u64)(uintptr_t)(slop_ram+" + int_to_string(val) + ")"
+    }
+    if kind == 15 {
+        return cx_la(g_lbl[val])
+    }
+    return "0u"
+}
+
+# jump targets: places other code can come to
+fn cx_mark(pc: int) {
+    if pc >= 0 and pc < g_code_len {
+        g_cx_lbl[pc / 4] = 1
+    }
+}
+
+fn cx_find_labels() {
+    g_cx_lbl = []
+    g_cx_fx = []
+    for i in 0..g_code_len / 4 {
+        push(g_cx_lbl, 0)
+        push(g_cx_fx, -1)
+    }
+    for i in 0..len(g_fx_at) {
+        let k = g_fx_kind[i]
+        if k >= 12 and k <= 15 {
+            g_cx_fx[g_fx_at[i] / 4] = i
+        }
+        if k == 15 {
+            cx_mark(g_lbl[g_fx_val[i]])
+        }
+    }
+    cx_mark(0)
+    let pc = 0
+    while pc < g_code_len {
+        let w = read32(pc)
+        if cx_bits(w, 26, 5) == 5 {
+            cx_mark(pc + cx_sx(cx_bits(w, 0, 26), 26) * 4)
+            if cx_bits(w, 31, 1) == 1 {
+                cx_mark(pc + 4)
+            }
+        } else if cx_bits(w, 24, 8) == 84 or cx_bits(w, 25, 6) == 26 {
+            cx_mark(pc + cx_sx(cx_bits(w, 5, 19), 19) * 4)
+        } else if cx_bits(w, 25, 6) == 27 {
+            cx_mark(pc + cx_sx(cx_bits(w, 5, 14), 14) * 4)
+        } else if cx_bits(w, 24, 5) == 16 and cx_bits(w, 31, 1) == 0 {
+            cx_mark(pc + cx_sx(cx_bits(w, 5, 19) * 4 + cx_bits(w, 29, 2), 21))
+        } else if (w & 4294966303) == 3594452992 {
+            cx_mark(pc + 4)
+        }
+        pc += 4
+    }
+}
+
+fn cx_bytes(name: string, data: array[int], n: int, ro: bool) -> string {
+    let parts: array[string] = []
+    let q = "static "
+    if ro {
+        q = "static const "
+    }
+    let size = n
+    if size == 0 {
+        size = 1
+    }
+    push(parts, q + "unsigned char " + name + "[" + int_to_string(size) + "] __attribute__((aligned(16)))")
+    if ro and n > 0 {
+        push(parts, "={")
+        let line = ""
+        for i in 0..n {
+            line = line + int_to_string(data[i]) + ","
+            if i % 32 == 31 {
+                push(parts, line + "\n")
+                line = ""
+            }
+        }
+        push(parts, line + "}")
+    }
+    push(parts, ";\n")
+    return join(parts, "")
+}
+
+# the whole program as C
+fn build_c() -> string {
+    if len(g_imp_name) > 0 {
+        err("C output: this program uses system libraries (" + g_imp_name[0] + "), which microcontrollers do not have")
+    }
+    let none: array[int] = []
+    resolve_fixups(0, 0, 0, none)
+    cx_find_labels()
+    let out: array[string] = []
+    push(out, "/* Made by the Slop compiler. Build it with any C compiler. */\n")
+    push(out, embed("runtime/mcu.h"))
+    push(out, cx_bytes("slop_ro", g_ro, len(g_ro), true))
+    push(out, cx_bytes("slop_ram", g_ro, bss_size(), false))
+    push(out, "static SLOP_NOINLINE int slop_run(void){\n")
+    let decl = "u64 sp,fa=0,fb=0;int fk=0;"
+    for r in 0..31 {
+        decl = decl + "u64 x" + int_to_string(r) + "=0;"
+    }
+    for r in 0..32 {
+        decl = decl + "u64 v" + int_to_string(r) + "=0,vh" + int_to_string(r) + "=0;"
+    }
+    push(out, decl + "\n(void)fk;sp=(u64)(uintptr_t)(slop_stack+SLOP_STACK_WORDS);\n")
+    g_cx_bad = []
+    g_cx_fk = 0
+    let pc = 0
+    while pc < g_code_len {
+        let w = read32(pc)
+        let line = ""
+        if g_cx_lbl[pc / 4] == 1 {
+            line = cx_l(pc) + ":"
+            g_cx_fk = 0
+        }
+        g_cx_unk = false
+        let c = cx_insn(pc, w)
+        if g_cx_unk {
+            push(g_cx_bad, "0x" + cx_hex32(w) + " at " + int_to_string(pc))
+            c = "slop_trap();"
+        }
+        if line != "" or c != "" {
+            push(out, line + c + "\n")
+        }
+        pc += 4
+    }
+    push(out, cx_l(g_code_len) + ":slop_trap();return 0;}\n")
+    if len(g_cx_bad) > 0 {
+        let shown: array[string] = []
+        for i in 0..len(g_cx_bad) {
+            if i < 20 {
+                push(shown, g_cx_bad[i])
+            }
+        }
+        print("C output: " + int_to_string(len(g_cx_bad)) + " instructions not handled: " + join(shown, ", "))
+        exit(1)
+    }
+    return join(out, "")
+}
+
+
+# writes the C output: one .c file, or a project folder for the board's tools
+fn write_c_output(path: string) {
+    let prog = build_c()
+    if g_mcu == 1 or g_mcu == 4 {
+        let hal = embed("runtime/hal_host.c")
+        if g_mcu == 4 {
+            hal = embed("runtime/hal_bare.c")
+        }
+        remove_file(path)
+        write_file(path, prog + hal)
+        return
+    }
+    let dir = path
+    while len(dir) > 1 and (ends_with(dir, "/") or ends_with(dir, "\\")) {
+        dir = slice(dir, 0, len(dir) - 1)
+    }
+    let name = cx_ident(slice(dir, len(dir_of(dir)), len(dir)))
+    make_dir(dir)
+    if g_mcu == 2 {
+        # an ESP-IDF project: idf.py set-target esp32 (or esp32s3, esp32c3...), then idf.py build flash monitor
+        make_dir(dir + "/main")
+        cx_write(dir + "/CMakeLists.txt", "# Made by the Slop compiler. Build: idf.py set-target esp32 && idf.py build flash monitor\ncmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(" + name + ")\n")
+        cx_write(dir + "/sdkconfig.defaults", embed("runtime/esp32_sdkconfig.txt"))
+        cx_write(dir + "/main/CMakeLists.txt", "idf_component_register(SRCS \"slop_program.c\" INCLUDE_DIRS \".\"\n    REQUIRES driver esp_timer esp_adc esp_wifi esp_netif esp_event nvs_flash lwip)\n# the program is machine-made C: quiet, and built for speed\ntarget_compile_options(${COMPONENT_LIB} PRIVATE -w -O2)\n")
+        cx_write(dir + "/main/slop_program.c", cx_wifi_flag() + prog + embed("runtime/hal_esp32.c"))
+        return
+    }
+    # an Arduino sketch folder: open NAME.ino in the Arduino IDE (or arduino-cli compile);
+    # the sketch must have the folder's own name
+    cx_write(dir + "/" + slice(dir, len(dir_of(dir)), len(dir)) + ".ino", embed("runtime/arduino_sketch.txt"))
+    cx_write(dir + "/slop_program.c", prog)
+    cx_write(dir + "/slop_hal.cpp", cx_wifi_flag() + embed("runtime/hal_arduino.cpp"))
+}
+
+fn cx_wifi_flag() -> string {
+    if g_mcu_wifi {
+        return ""
+    }
+    return "/* the program never turns Wi-Fi on: leave it out (delete this line to keep it) */\n#define SLOP_NO_WIFI 1\n"
+}
+
+fn cx_write(path: string, text: string) {
+    remove_file(path)
+    write_file(path, text)
+}
+
+# a name usable for a project (letters, digits and _)
+fn cx_ident(s: string) -> string {
+    let out = ""
+    for i in 0..len(s) {
+        let c = byte_at(s, i)
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 {
+            out = out + chr(c)
+        } else {
+            out = out + "_"
+        }
+    }
+    if out == "" {
+        return "slop_app"
+    }
+    return out
+}
+
 fn write_executable(path: string) {
+    if g_mcu > 0 {
+        write_c_output(path)
+        return
+    }
     if g_target == 2 {
         build_macho()
     } else {
@@ -11594,6 +13063,15 @@ fn output_name(src: string) -> string {
     }
     if g_target == 3 {
         return base + ".exe"
+    }
+    if g_mcu == 1 or g_mcu == 4 {
+        return base + ".c"
+    }
+    if g_mcu == 2 {
+        return base + "_esp32"
+    }
+    if g_mcu == 3 {
+        return base + "_arduino"
     }
     return base
 }
@@ -11622,6 +13100,18 @@ fn build(src_path: string, out_path: string) {
 
 # target name -> system (g_target: 1 Linux, 2 macOS, 3 Windows) and CPU (g_arch: 1 x86-64, 2 ARM64)
 fn set_target(name: string) -> bool {
+    # C output for microcontrollers: 1 plain C (runs on a computer too),
+    # 2 an ESP-IDF project folder, 3 an Arduino sketch folder, 4 C for any
+    # chip with a C library
+    let cnames = ["c", "esp32", "arduino", "bare"]
+    for i in 0..len(cnames) {
+        if cnames[i] == name {
+            g_target = 1
+            g_arch = 2
+            g_mcu = i + 1
+            return true
+        }
+    }
     let names = ["linux", "macos", "windows", "linux-arm64", "macos-arm64", "windows-arm64"]
     for i in 0..len(names) {
         if names[i] == name {
