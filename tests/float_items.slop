@@ -1,0 +1,39 @@
+# float list items read and written straight from memory, and float
+# registers given to the busiest names
+fn dot3(xs: array[float], ys: array[float], i: int) -> float {
+    return xs[i] * ys[i] + xs[i + 1] * ys[i + 1] + xs[i * 2 - i + 2] * ys[2 + i]
+}
+
+# more than 8 float names; the busy ones come last
+fn busy(n: int) -> float {
+    a1 = 1.5
+    a2 = 2.5
+    a3 = 3.5
+    a4 = 4.5
+    a5 = 5.5
+    a6 = 6.5
+    a7 = 7.5
+    a8 = 8.5
+    a9 = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8
+    s = 0.0
+    t = 0.25
+    u = 0.0
+    xs: array[float] = [0.5, 1.5, 2.5, 3.5]
+    for i in 0..n {
+        s = s + t * xs[i % 4]
+        u = u + s * 0.5 - t
+        t = t + 0.125
+        xs[i % 4] = xs[i % 4] + u * 0.001
+    }
+    return s + u + a9 + xs[0] + xs[3]
+}
+
+xs: array[float] = [1.0, 2.0, 3.0, 4.0, 5.0]
+ys: array[float] = [0.5, 0.25, 2.0, 1.0, 3.0]
+print(dot3(xs, ys, 0), dot3(xs, ys, 1), dot3(xs, ys, 2))
+k = 2
+xs[k + 1] = xs[k] * 10.0 + ys[k * 2]
+xs[0] = 7.25
+ints: array[int] = [1, 2, 3]
+ints[k - 1] = ints[0] + 40
+print(xs, ints, busy(10), busy(1000))
