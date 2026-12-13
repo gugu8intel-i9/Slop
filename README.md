@@ -215,7 +215,7 @@ Run `bin/slop run examples/benchmark.slop` to time a few more workloads on your 
 | [TUI.md](TUI.md) | terminal apps with `use "tui"` |
 | [LOW_LEVEL.md](LOW_LEVEL.md) | raw memory and CPU access, and the `cpu`, `ram` and `gpu` modules ([CPU](LOW_LEVEL_CPU.md), [RAM](LOW_LEVEL_RAM.md), [GPU](LOW_LEVEL_GPU.md)) |
 
-After changing `compiler.slop` or `runtime/`, rebuild the compilers (from any system) and run the tests:
+After changing `compiler.slop`, `runtime/` or `std/`, rebuild the compilers (from any system) and run the tests:
 
 ```bash
 bin/slop compiler.slop bin/slop
