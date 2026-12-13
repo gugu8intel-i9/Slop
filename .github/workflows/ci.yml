@@ -1,6 +1,28 @@
 name: Slop CI
 on: [push, pull_request]
 jobs:
+  compilers-match-source:
+    # the compilers in bin/ carry the runtime and std built in, and the test
+    # jobs below run those compilers, so they must be rebuilt from this source
+    name: Compilers in bin/ match the source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: rebuild every compiler and compare
+        run: |
+          stale=""
+          bin/slop compiler.slop new-slop
+          cmp -s new-slop bin/slop || stale="$stale bin/slop"
+          for t in linux-arm64:slop-linux-arm64 macos:slop-macos macos-arm64:slop-macos-arm64 windows:slop.exe windows-arm64:slop-windows-arm64.exe; do
+            bin/slop --target "${t%%:*}" compiler.slop new-compiler
+            cmp -s new-compiler "bin/${t##*:}" || stale="$stale bin/${t##*:}"
+          done
+          if [ -n "$stale" ]; then
+            echo "Out of date:$stale"
+            echo "Rebuild them (README.md, rebuild the compilers) and commit."
+            exit 1
+          fi
+          echo "all 6 compilers match the source"
   test:
     strategy:
       fail-fast: false
